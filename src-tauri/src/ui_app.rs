@@ -2,7 +2,7 @@
 //! Closing this window terminates the entire `--ui` process, freeing 100% of WebView2 RAM.
 
 use crate::config::AppConfig;
-use crate::ipc::{IpcClient, IpcCommand, RuntimeInfo};
+use crate::ipc::{IpcClient, IpcCommand, RuntimeInfo, UiNavRequest};
 use crate::theme::{self, SystemTheme};
 use crate::window;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -110,7 +110,14 @@ fn preview_lock_flyout(
     }
 }
 
-pub fn run_ui(port: u16, token: String) {
+#[tauri::command]
+fn consume_ui_nav(state: tauri::State<'_, UiState>) -> Option<UiNavRequest> {
+    let ipc = state.ipc.as_ref()?;
+    let val = ipc.call(IpcCommand::ConsumeUiNav).ok()?;
+    serde_json::from_value(val).ok().flatten()
+}
+
+pub fn run_ui(port: u16, token: String, initial_tab: String, check_update: bool) {
     let ipc = if port != 0 && !token.is_empty() {
         Some(IpcClient::new(port, token))
     } else {
@@ -124,13 +131,19 @@ pub fn run_ui(port: u16, token: String) {
         .unwrap_or_else(AppConfig::load);
     let initial_dark = resolve_is_dark(&initial_cfg, &theme::get_system_theme());
 
+    let url_path = if check_update {
+        format!("index.html#settings?tab={initial_tab}&check=1")
+    } else {
+        format!("index.html#settings?tab={initial_tab}")
+    };
+
     tauri::Builder::default()
         .manage(UiState { ipc })
         .setup(move |app| {
             let settings_window = WebviewWindowBuilder::new(
                 app,
                 "settings",
-                WebviewUrl::App("index.html#settings".into()),
+                WebviewUrl::App(url_path.into()),
             )
             .title("MoeFlyout 设置")
             .inner_size(820.0, 610.0)
@@ -160,6 +173,7 @@ pub fn run_ui(port: u16, token: String) {
             open_external_url,
             preview_volume_flyout,
             preview_lock_flyout,
+            consume_ui_nav,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MoeFlyout Settings UI");

@@ -22,7 +22,9 @@ pub mod imp {
     pub const CMD_PREVIEW_VOLUME: u32 = 1002;
     pub const CMD_PREVIEW_LOCK: u32 = 1003;
     pub const CMD_TOGGLE_AUTOSTART: u32 = 1004;
-    pub const CMD_QUIT: u32 = 1005;
+    pub const CMD_CHECK_UPDATE: u32 = 1005;
+    pub const CMD_OPEN_ABOUT: u32 = 1006;
+    pub const CMD_QUIT: u32 = 1007;
 
     pub struct NativeTray {
         hwnd: HWND,
@@ -123,6 +125,24 @@ pub mod imp {
                     autostart_flag,
                     CMD_TOGGLE_AUTOSTART as usize,
                     if zh { "开机自启" } else { "Launch at Startup" },
+                );
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+                append_str(
+                    hmenu,
+                    MF_STRING,
+                    CMD_CHECK_UPDATE as usize,
+                    if zh { "检查更新" } else { "Check for Updates" },
+                );
+                append_str(
+                    hmenu,
+                    MF_STRING,
+                    CMD_OPEN_ABOUT as usize,
+                    if zh {
+                        "关于 MoeFlyout"
+                    } else {
+                        "About MoeFlyout"
+                    },
                 );
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 

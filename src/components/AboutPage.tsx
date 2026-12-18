@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CheckCircle2,
@@ -31,6 +31,7 @@ interface UpdateResult {
 interface Props {
   config: AppConfig;
   onUpdate: (patch: Partial<AppConfig>) => Promise<void>;
+  autoCheckToken?: number;
 }
 
 function compareSemver(a: string, b: string): number {
@@ -50,7 +51,11 @@ function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-export const AboutPage: React.FC<Props> = ({ config, onUpdate }) => {
+export const AboutPage: React.FC<Props> = ({
+  config,
+  onUpdate,
+  autoCheckToken = 0,
+}) => {
   const lang = config.language;
   const t = getText(lang);
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
@@ -60,6 +65,7 @@ export const AboutPage: React.FC<Props> = ({ config, onUpdate }) => {
   const [updateState, setUpdateState] = useState<UpdateResult>({
     status: "idle",
   });
+  const lastCheckedTokenRef = useRef(0);
 
   useEffect(() => {
     setRepoDraft(config.updateRepo || "Moebyte/MoeFlyout");
@@ -71,7 +77,15 @@ export const AboutPage: React.FC<Props> = ({ config, onUpdate }) => {
       .catch(() => {});
   }, []);
 
-  const currentVersion = runtime?.version || "0.1.0";
+  useEffect(() => {
+    if (autoCheckToken > 0 && runtime && lastCheckedTokenRef.current !== autoCheckToken) {
+      lastCheckedTokenRef.current = autoCheckToken;
+      void handleCheckUpdate();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoCheckToken, runtime]);
+
+  const currentVersion = runtime?.version || "0.2.2";
   const repoSlug = (config.updateRepo || "Moebyte/MoeFlyout").trim();
 
   const openUrl = (url: string) => {

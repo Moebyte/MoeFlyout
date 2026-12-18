@@ -20,6 +20,24 @@ import { MoeFlyoutIcon, MoeFlyoutWordmark } from "./BrandLogos";
 
 type NavTab = "general" | "placement" | "features" | "about";
 
+interface UiNavRequest {
+  tab: string;
+  checkUpdate: boolean;
+}
+
+function parseInitialNav(): { tab: NavTab; checkUpdate: boolean } {
+  const hash = window.location.hash || "";
+  const qIdx = hash.indexOf("?");
+  if (qIdx === -1) return { tab: "general", checkUpdate: false };
+  const params = new URLSearchParams(hash.slice(qIdx + 1));
+  const rawTab = params.get("tab");
+  const tab: NavTab =
+    rawTab === "placement" || rawTab === "features" || rawTab === "about"
+      ? rawTab
+      : "general";
+  return { tab, checkUpdate: params.get("check") === "1" };
+}
+
 const POSITIONS: FlyoutPosition[] = [
   "top-left",
   "top-center",
@@ -56,12 +74,16 @@ const FluentToggle: React.FC<ToggleProps> = ({ checked, onChange }) => (
 );
 
 export const SettingsView: React.FC = () => {
+  const initialNav = parseInitialNav();
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [sysTheme, setSysTheme] = useState<SystemTheme>({
     isDark: false,
     accentColor: "#2563eb",
   });
-  const [activeTab, setActiveTab] = useState<NavTab>("general");
+  const [activeTab, setActiveTab] = useState<NavTab>(initialNav.tab);
+  const [autoCheckToken, setAutoCheckToken] = useState<number>(
+    initialNav.checkUpdate ? 1 : 0,
+  );
   const [savedNotice, setSavedNotice] = useState(false);
 
   const loadInitial = async () => {
@@ -81,9 +103,29 @@ export const SettingsView: React.FC = () => {
     const unlistenCfg = listen<AppConfig>("config:updated", (e) => {
       setConfig(e.payload);
     });
+    const onFocus = () => {
+      invoke<UiNavRequest | null>("consume_ui_nav")
+        .then((nav) => {
+          if (!nav) return;
+          if (
+            nav.tab === "general" ||
+            nav.tab === "placement" ||
+            nav.tab === "features" ||
+            nav.tab === "about"
+          ) {
+            setActiveTab(nav.tab);
+          }
+          if (nav.checkUpdate) {
+            setAutoCheckToken((n) => n + 1);
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
     return () => {
       unlistenRefresh.then((fn) => fn());
       unlistenCfg.then((fn) => fn());
+      window.removeEventListener("focus", onFocus);
     };
   }, []);
 
@@ -825,7 +867,11 @@ export const SettingsView: React.FC = () => {
           )}
 
           {activeTab === "about" && (
-            <AboutPage config={config} onUpdate={updateConfig} />
+            <AboutPage
+              config={config}
+              onUpdate={updateConfig}
+              autoCheckToken={autoCheckToken}
+            />
           )}
         </div>
       </main>

@@ -17,7 +17,9 @@ pub fn run() {
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(0);
         let token = find_arg_value(&args, "--ipc-token").unwrap_or_default();
-        ui_app::run_ui(port, token);
+        let tab = find_arg_value(&args, "--tab").unwrap_or_else(|| "general".to_string());
+        let check_update = args.iter().any(|a| a == "--check-update");
+        ui_app::run_ui(port, token, tab, check_update);
         return;
     }
 

@@ -6,12 +6,14 @@ pub mod imp {
     use crate::audio::AudioController;
     use crate::config::AppConfig;
     use crate::flyout_native::{FlyoutContent, NativeFlyout};
-    use crate::ipc::{generate_session_token, spawn_ipc_server, IpcCommand, RuntimeInfo};
+    use crate::ipc::{
+        generate_session_token, spawn_ipc_server, IpcCommand, RuntimeInfo, UiNavRequest,
+    };
     use crate::keyboard::{self, KeyboardEvent, LockKeyEvent, LockKeyKind};
     use crate::theme;
     use crate::win_tray::{
-        NativeTray, CMD_OPEN_SETTINGS, CMD_PREVIEW_LOCK, CMD_PREVIEW_VOLUME, CMD_QUIT,
-        CMD_TOGGLE_AUTOSTART, WM_TRAY_CALLBACK,
+        NativeTray, CMD_CHECK_UPDATE, CMD_OPEN_ABOUT, CMD_OPEN_SETTINGS, CMD_PREVIEW_LOCK,
+        CMD_PREVIEW_VOLUME, CMD_QUIT, CMD_TOGGLE_AUTOSTART, WM_TRAY_CALLBACK,
     };
     use parking_lot::{Mutex, RwLock};
     use std::collections::VecDeque;
@@ -77,6 +79,7 @@ pub mod imp {
         last_volume_emit_ms: AtomicU64,
         startup_ready: AtomicBool,
         ui_child: Mutex<Option<Child>>,
+        pending_ui_nav: Mutex<Option<UiNavRequest>>,
         ipc_port: u16,
         ipc_token: String,
     }
@@ -105,11 +108,14 @@ pub mod imp {
             }
         }
 
-        fn open_settings_ui(&self) {
+        fn open_settings_ui(&self, tab: &str, check_update: bool) {
             let mut guard = self.ui_child.lock();
             if let Some(ref mut child) = *guard {
                 if let Ok(None) = child.try_wait() {
-                    // Already running — focus existing Settings window
+                    *self.pending_ui_nav.lock() = Some(UiNavRequest {
+                        tab: tab.to_string(),
+                        check_update,
+                    });
                     unsafe {
                         if let Ok(hwnd) = FindWindowW(None, w!("MoeFlyout 设置")) {
                             if !hwnd.is_invalid() {
@@ -122,18 +128,23 @@ pub mod imp {
                 }
             }
             *guard = None;
+            *self.pending_ui_nav.lock() = None;
 
             if let Ok(exe) = std::env::current_exe() {
-                if let Ok(child) = Command::new(exe)
-                    .args([
-                        "--ui",
-                        "--ipc-port",
-                        &self.ipc_port.to_string(),
-                        "--ipc-token",
-                        &self.ipc_token,
-                    ])
-                    .spawn()
-                {
+                let mut cmd = Command::new(exe);
+                cmd.args([
+                    "--ui",
+                    "--ipc-port",
+                    &self.ipc_port.to_string(),
+                    "--ipc-token",
+                    &self.ipc_token,
+                    "--tab",
+                    tab,
+                ]);
+                if check_update {
+                    cmd.arg("--check-update");
+                }
+                if let Ok(child) = cmd.spawn() {
                     *guard = Some(child);
                 }
             }
@@ -198,6 +209,7 @@ pub mod imp {
             last_volume_emit_ms: AtomicU64::new(0),
             startup_ready: AtomicBool::new(false),
             ui_child: Mutex::new(None),
+            pending_ui_nav: Mutex::new(None),
             ipc_port,
             ipc_token: token,
         });
@@ -399,6 +411,10 @@ pub mod imp {
                 core.enqueue_flyout(FlyoutContent::LockKey(LockKeyEvent { key: kind, is_on }));
                 Ok(serde_json::Value::Null)
             }
+            IpcCommand::ConsumeUiNav => {
+                let nav = core.pending_ui_nav.lock().take();
+                serde_json::to_value(nav).map_err(|e| e.to_string())
+            }
         }
     }
 
@@ -435,13 +451,15 @@ pub mod imp {
                     let vol = data.core.audio.get_state();
                     data.core.enqueue_flyout(FlyoutContent::Volume(vol));
                 } else if ev == WM_LBUTTONDBLCLK {
-                    data.core.open_settings_ui();
+                    data.core.open_settings_ui("general", false);
                 } else if ev == WM_RBUTTONUP {
                     let mut cfg = data.core.config.read().clone();
                     cfg.auto_start = theme::get_auto_start();
                     if let Some(cmd) = data.tray.show_context_menu(&cfg) {
                         match cmd {
-                            CMD_OPEN_SETTINGS => data.core.open_settings_ui(),
+                            CMD_OPEN_SETTINGS => data.core.open_settings_ui("general", false),
+                            CMD_CHECK_UPDATE => data.core.open_settings_ui("about", true),
+                            CMD_OPEN_ABOUT => data.core.open_settings_ui("about", false),
                             CMD_PREVIEW_VOLUME => {
                                 let vol = data.core.audio.get_state();
                                 data.core.enqueue_flyout(FlyoutContent::Volume(vol));

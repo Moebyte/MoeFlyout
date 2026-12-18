@@ -13,6 +13,13 @@ pub struct RuntimeInfo {
     pub is_portable: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiNavRequest {
+    pub tab: String,
+    pub check_update: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", content = "payload", rename_all = "snake_case")]
 pub enum IpcCommand {
@@ -21,6 +28,7 @@ pub enum IpcCommand {
     GetRuntimeInfo,
     PreviewVolume,
     PreviewLock { key: String, is_on: bool },
+    ConsumeUiNav,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
