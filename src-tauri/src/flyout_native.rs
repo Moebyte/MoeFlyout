@@ -1,5 +1,5 @@
 //! Pure Win32 + Direct2D + DirectWrite + Always-Active Win11 Acrylic Flyout renderer.
-//! Zero WebView2, zero Chromium, hardware-accelerated at native DPI.
+//! Supports mouse edge/corner drag-resizing, custom dimensions, and lossless vector scaling.
 
 #[cfg(windows)]
 pub mod imp {
@@ -50,16 +50,18 @@ pub mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
-        KillTimer, LoadCursorW, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
+        GetWindowRect, KillTimer, LoadCursorW, RegisterClassW, SetCursor, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
+        IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
         WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     const TIMER_AUTOHIDE: usize = 1;
     const WCA_ACCENT_POLICY: u32 = 19;
     const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+    const EDGE_GRIP_DIP: f32 = 6.0;
 
     #[repr(C)]
     struct AccentPolicy {
@@ -82,6 +84,21 @@ pub mod imp {
         LockKey(LockKeyEvent),
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ResizeEdge {
+        None,
+        Left,
+        Right,
+        Top,
+        Bottom,
+        TopLeft,
+        TopRight,
+        BottomLeft,
+        BottomRight,
+    }
+
+    pub type OnResizeCallback = Box<dyn Fn(bool, u16, u16) + Send + Sync>;
+
     struct FlyoutState {
         hwnd: HWND,
         d2d_factory: ID2D1Factory,
@@ -89,6 +106,7 @@ pub mod imp {
         render_target: Option<ID2D1HwndRenderTarget>,
         stroke_round: ID2D1StrokeStyle,
         audio: AudioController,
+        on_resize: OnResizeCallback,
 
         content: Option<FlyoutContent>,
         config: AppConfig,
@@ -99,8 +117,14 @@ pub mod imp {
 
         hovered: bool,
         hover_mute: bool,
-        dragging: bool,
+        dragging_slider: bool,
         tracking_leave: bool,
+
+        // Direct mouse edge-drag resize state
+        hover_edge: ResizeEdge,
+        resizing_edge: ResizeEdge,
+        resize_start_cursor: POINT,
+        resize_start_rect: RECT,
 
         // Cached interactive hit-test regions in logical DIPs
         mute_rect: D2D_RECT_F,
@@ -112,7 +136,12 @@ pub mod imp {
     }
 
     impl NativeFlyout {
-        pub fn new(audio: AudioController, config: AppConfig, theme: SystemTheme) -> Result<Self, String> {
+        pub fn new(
+            audio: AudioController,
+            config: AppConfig,
+            theme: SystemTheme,
+            on_resize: OnResizeCallback,
+        ) -> Result<Self, String> {
             unsafe {
                 let hinstance: HINSTANCE = GetModuleHandleW(None)
                     .map_err(|e| format!("GetModuleHandleW failed: {e}"))?
@@ -177,6 +206,7 @@ pub mod imp {
                     render_target: None,
                     stroke_round,
                     audio,
+                    on_resize,
                     content: None,
                     config,
                     theme,
@@ -185,8 +215,12 @@ pub mod imp {
                     dpi,
                     hovered: false,
                     hover_mute: false,
-                    dragging: false,
+                    dragging_slider: false,
                     tracking_leave: false,
+                    hover_edge: ResizeEdge::None,
+                    resizing_edge: ResizeEdge::None,
+                    resize_start_cursor: POINT::default(),
+                    resize_start_rect: RECT::default(),
                     mute_rect: D2D_RECT_F::default(),
                     slider_rect: D2D_RECT_F::default(),
                 });
@@ -202,6 +236,15 @@ pub mod imp {
         }
 
         pub fn show(&mut self, content: FlyoutContent, config: AppConfig, theme: SystemTheme) {
+            // Avoid interrupting an active user drag-resize
+            if self.state.resizing_edge != ResizeEdge::None {
+                self.state.content = Some(content);
+                unsafe {
+                    self.state.paint();
+                }
+                return;
+            }
+
             let (lw, lh) = flyout_dimensions(&config, &content);
             let is_dark = resolve_is_dark(&config, &theme);
 
@@ -257,7 +300,7 @@ pub mod imp {
                 self.state.ensure_render_target(phys_w as u32, phys_h as u32);
                 self.state.paint();
 
-                if !self.state.hovered && !self.state.dragging {
+                if !self.state.hovered && !self.state.dragging_slider {
                     let _ = SetTimer(hwnd, TIMER_AUTOHIDE, config.duration_ms as u32, None);
                 }
             }
@@ -320,6 +363,105 @@ pub mod imp {
             }
         }
 
+        fn hit_test_edge(&self, dip_x: f32, dip_y: f32) -> ResizeEdge {
+            let left = dip_x <= EDGE_GRIP_DIP;
+            let right = dip_x >= self.logical_w - EDGE_GRIP_DIP;
+            let top = dip_y <= EDGE_GRIP_DIP;
+            let bottom = dip_y >= self.logical_h - EDGE_GRIP_DIP;
+
+            match (left, right, top, bottom) {
+                (true, _, true, _) => ResizeEdge::TopLeft,
+                (_, true, true, _) => ResizeEdge::TopRight,
+                (true, _, _, true) => ResizeEdge::BottomLeft,
+                (_, true, _, true) => ResizeEdge::BottomRight,
+                (true, _, _, _) => ResizeEdge::Left,
+                (_, true, _, _) => ResizeEdge::Right,
+                (_, _, true, _) => ResizeEdge::Top,
+                (_, _, _, true) => ResizeEdge::Bottom,
+                _ => ResizeEdge::None,
+            }
+        }
+
+        unsafe fn apply_cursor_for_edge(&self, edge: ResizeEdge) {
+            let idc = match edge {
+                ResizeEdge::Left | ResizeEdge::Right => IDC_SIZEWE,
+                ResizeEdge::Top | ResizeEdge::Bottom => IDC_SIZENS,
+                ResizeEdge::TopLeft | ResizeEdge::BottomRight => IDC_SIZENWSE,
+                ResizeEdge::TopRight | ResizeEdge::BottomLeft => IDC_SIZENESW,
+                ResizeEdge::None => IDC_ARROW,
+            };
+            if let Ok(hcur) = LoadCursorW(None, idc) {
+                SetCursor(hcur);
+            }
+        }
+
+        unsafe fn handle_edge_drag(&mut self) {
+            let mut cur = POINT::default();
+            if GetCursorPos(&mut cur).is_err() {
+                return;
+            }
+            let dx = cur.x - self.resize_start_cursor.x;
+            let dy = cur.y - self.resize_start_cursor.y;
+            let scale = self.dpi as f32 / 96.0;
+
+            let is_vol = matches!(self.content, Some(FlyoutContent::Volume(_)));
+            let (min_w_dip, max_w_dip, min_h_dip, max_h_dip) = if is_vol {
+                (180.0_f32, 520.0_f32, 40.0_f32, 140.0_f32)
+            } else {
+                (160.0_f32, 480.0_f32, 44.0_f32, 140.0_f32)
+            };
+            let min_w = (min_w_dip * scale).round() as i32;
+            let max_w = (max_w_dip * scale).round() as i32;
+            let min_h = (min_h_dip * scale).round() as i32;
+            let max_h = (max_h_dip * scale).round() as i32;
+
+            let mut l = self.resize_start_rect.left;
+            let mut r = self.resize_start_rect.right;
+            let mut t = self.resize_start_rect.top;
+            let mut b = self.resize_start_rect.bottom;
+
+            match self.resizing_edge {
+                ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft => {
+                    let nw = (r - (l + dx)).clamp(min_w, max_w);
+                    l = r - nw;
+                }
+                ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight => {
+                    let nw = ((r + dx) - l).clamp(min_w, max_w);
+                    r = l + nw;
+                }
+                _ => {}
+            }
+
+            match self.resizing_edge {
+                ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight => {
+                    let nh = (b - (t + dy)).clamp(min_h, max_h);
+                    t = b - nh;
+                }
+                ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight => {
+                    let nh = ((b + dy) - t).clamp(min_h, max_h);
+                    b = t + nh;
+                }
+                _ => {}
+            }
+
+            let phys_w = (r - l).max(min_w);
+            let phys_h = (b - t).max(min_h);
+            self.logical_w = phys_w as f32 / scale;
+            self.logical_h = phys_h as f32 / scale;
+
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                l,
+                t,
+                phys_w,
+                phys_h,
+                SWP_NOACTIVATE,
+            );
+            self.ensure_render_target(phys_w as u32, phys_h as u32);
+            self.paint();
+        }
+
         unsafe fn paint(&mut self) {
             let Some(content) = self.content.clone() else {
                 return;
@@ -352,7 +494,6 @@ pub mod imp {
             let h = self.logical_h;
 
             rt.BeginDraw();
-            // Pure transparent clear so native Windows 11 Acrylic frosted glass shines through
             rt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
 
             // Subtle glass top light refraction gradient
@@ -418,18 +559,21 @@ pub mod imp {
             let show_dev = !compact && self.config.volume_show_device_name;
             let w = self.logical_w;
             let h = self.logical_h;
-            let pad_x = if compact { 12.0 } else { 15.0 };
 
-            let row_cy = if show_dev { h - 22.0 } else { h * 0.5 };
+            // Proportionally scale typography/icons with height so dragging larger/smaller looks balanced
+            let base_h = if show_dev { 72.0 } else { 58.0 };
+            let k = (h / base_h).clamp(0.75, 1.85);
+            let pad_x = (15.0 * k).clamp(11.0, 26.0);
+            let row_cy = if show_dev { h - 22.0 * k } else { h * 0.5 };
 
-            // Optional audio device friendly name above the bar
             if show_dev {
+                let dev_font = (self.config.font_size as f32 * 0.70 * k).clamp(9.0, 22.0);
                 if let Ok(fmt) = create_text_format(
                     &self.dwrite_factory,
-                    11.0,
+                    dev_font,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                 ) {
-                    let dev_rect = rect(pad_x + 4.0, 8.0, w - pad_x - 4.0, 24.0);
+                    let dev_rect = rect(pad_x + 4.0, 6.0 * k, w - pad_x - 4.0, 24.0 * k);
                     if let Ok(brush) = rt.CreateSolidColorBrush(&text_muted, None) {
                         let wide: Vec<u16> = vol.device_name.encode_utf16().collect();
                         rt.DrawText(
@@ -444,13 +588,13 @@ pub mod imp {
                 }
             }
 
-            // 1. Mute button hit rect + subtle hover pill
-            let btn_sz = if compact { 28.0 } else { 32.0 };
+            // 1. Mute button
+            let btn_sz = (32.0 * k).clamp(24.0, 52.0);
             let btn_l = pad_x;
             let btn_t = row_cy - btn_sz * 0.5;
             self.mute_rect = rect(btn_l, btn_t, btn_l + btn_sz, btn_t + btn_sz);
 
-            if self.hover_mute {
+            if self.hover_mute && self.hover_edge == ResizeEdge::None {
                 let hover_col = if is_dark {
                     color(1.0, 1.0, 1.0, 0.10)
                 } else {
@@ -460,8 +604,8 @@ pub mod imp {
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: self.mute_rect,
-                            radiusX: 6.0,
-                            radiusY: 6.0,
+                            radiusX: 6.0 * k,
+                            radiusY: 6.0 * k,
                         },
                         &hb,
                     );
@@ -481,21 +625,27 @@ pub mod imp {
                 rt,
                 btn_l + btn_sz * 0.5,
                 row_cy,
-                if compact { 16.0 } else { 18.0 },
+                (18.0 * k).clamp(14.0, 30.0),
                 vol.volume,
                 vol.muted,
                 icon_col,
             );
 
             // 2. Slider track + active fill + hover-revealed WinUI 3 thumb
-            let num_w = if compact { 26.0 } else { 30.0 };
-            let track_l = btn_l + btn_sz + 10.0;
-            let track_r = w - pad_x - num_w - 10.0;
-            let track_w = (track_r - track_l).max(40.0);
-            let track_h = 4.0;
+            let num_w = (30.0 * k).clamp(24.0, 52.0);
+            let gap = (10.0 * k).clamp(8.0, 18.0);
+            let track_l = btn_l + btn_sz + gap;
+            let track_r = w - pad_x - num_w - gap;
+            let track_w = (track_r - track_l).max(36.0);
+            let track_h = (4.0 * k).clamp(3.2, 7.5);
             let track_t = row_cy - track_h * 0.5;
 
-            self.slider_rect = rect(track_l - 6.0, row_cy - 14.0, track_r + 6.0, row_cy + 14.0);
+            self.slider_rect = rect(
+                track_l - 4.0,
+                row_cy - 14.0 * k,
+                track_r + 4.0,
+                row_cy + 14.0 * k,
+            );
 
             let track_bg = if is_dark {
                 color(1.0, 1.0, 1.0, 0.24)
@@ -516,8 +666,8 @@ pub mod imp {
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: rect(track_l, track_t, track_r, track_t + track_h),
-                        radiusX: 2.0,
-                        radiusY: 2.0,
+                        radiusX: track_h * 0.5,
+                        radiusY: track_h * 0.5,
                     },
                     &tb,
                 );
@@ -533,21 +683,29 @@ pub mod imp {
                 if let Ok(fb) = rt.CreateSolidColorBrush(&fill_col, None) {
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: rect(track_l, track_t, track_l + fill_w.max(4.0), track_t + track_h),
-                            radiusX: 2.0,
-                            radiusY: 2.0,
+                            rect: rect(
+                                track_l,
+                                track_t,
+                                track_l + fill_w.max(track_h),
+                                track_t + track_h,
+                            ),
+                            radiusX: track_h * 0.5,
+                            radiusY: track_h * 0.5,
                         },
                         &fb,
                     );
                 }
             }
 
-            if self.hovered || self.dragging {
+            if (self.hovered && self.hover_edge == ResizeEdge::None) || self.dragging_slider {
                 let thumb_x = track_l + fill_w;
-                let outer_r = 7.5;
-                let inner_r = if self.dragging { 3.0 } else { 3.8 };
+                let outer_r = (7.5 * k).clamp(6.0, 12.0);
+                let inner_r = if self.dragging_slider {
+                    outer_r * 0.40
+                } else {
+                    outer_r * 0.50
+                };
 
-                // Soft shadow ring
                 if let Ok(sb) = rt.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 0.20), None) {
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
@@ -587,7 +745,7 @@ pub mod imp {
 
             // 3. Volume percentage number
             let num_col = if vol.muted { text_muted } else { text_primary };
-            let num_font_size = if compact { 14.0 } else { 15.5 };
+            let num_font_size = (self.config.font_size as f32 * 0.97 * k).clamp(10.0, 34.0);
             if let Ok(fmt) = create_text_format(
                 &self.dwrite_factory,
                 num_font_size,
@@ -595,7 +753,13 @@ pub mod imp {
             ) {
                 if let Ok(nb) = rt.CreateSolidColorBrush(&num_col, None) {
                     let num_str: Vec<u16> = vol.volume.to_string().encode_utf16().collect();
-                    let num_rect = rect(w - pad_x - num_w, row_cy - 14.0, w - pad_x, row_cy + 14.0);
+                    let num_w_eff = (num_font_size * 2.05).max(num_w);
+                    let num_rect = rect(
+                        w - pad_x - num_w_eff,
+                        row_cy - num_font_size * 0.95,
+                        w - pad_x,
+                        row_cy + num_font_size * 0.95,
+                    );
                     rt.DrawText(
                         &num_str,
                         &fmt,
@@ -626,7 +790,6 @@ pub mod imp {
             let oy = cy - size * 0.5;
             let stroke = 1.8 * s;
 
-            // Speaker body polygon: (3,9)-(7,9)-(12,5)-(12,19)-(7,15)-(3,15)
             if let Ok(geo) = self.d2d_factory.CreatePathGeometry() {
                 if let Ok(sink) = geo.Open() {
                     sink.BeginFigure(pt(ox + 3.0 * s, oy + 9.0 * s), D2D1_FIGURE_BEGIN_HOLLOW);
@@ -644,7 +807,6 @@ pub mod imp {
             }
 
             if muted || vol == 0 {
-                // Crisp X cross
                 rt.DrawLine(
                     pt(ox + 16.0 * s, oy + 9.2 * s),
                     pt(ox + 21.2 * s, oy + 14.4 * s),
@@ -702,15 +864,14 @@ pub mod imp {
             self.mute_rect = D2D_RECT_F::default();
             self.slider_rect = D2D_RECT_F::default();
 
-            let compact = self.config.compact_mode;
             let w = self.logical_w;
             let h = self.logical_h;
+            let k = (h / 60.0).clamp(0.72, 1.85);
             let active = lock.is_on || lock.key == LockKeyKind::Insert;
             let label = format_lock_label(&self.config.language, lock.key, lock.is_on);
-            let font_size = if compact { 14.5 } else { 16.0 };
-            let icon_sz = if compact { 17.0 } else { 20.0 };
+            let font_size = (self.config.font_size as f32 * k).clamp(10.0, 34.0);
+            let icon_sz = (font_size * 1.38).clamp(15.0, 40.0);
 
-            // Measure exact text width so icon + text are mathematically centered
             let Ok(fmt) = create_text_format(
                 &self.dwrite_factory,
                 font_size,
@@ -721,26 +882,26 @@ pub mod imp {
             let wide: Vec<u16> = label.encode_utf16().collect();
             let text_w = self
                 .dwrite_factory
-                .CreateTextLayout(&wide, &fmt, w - 32.0, 32.0)
+                .CreateTextLayout(&wide, &fmt, (w - 28.0).max(40.0), 40.0 * k)
                 .ok()
                 .and_then(|layout| {
                     let mut m = Default::default();
                     layout.GetMetrics(&mut m).ok()?;
                     Some(m.width)
                 })
-                .unwrap_or(110.0);
+                .unwrap_or(104.0 * k);
 
-            let gap = 10.0;
+            let gap = 13.0 * k;
             let total_w = icon_sz + gap + text_w;
-            let start_x = (w - total_w) * 0.5;
-            let row_cy = if compact { h * 0.42 } else { h * 0.43 };
+            let start_x = ((w - total_w) * 0.5).max(12.0);
+            let row_cy = h * 0.43;
 
             let icon_col = if active {
                 text_primary
             } else if is_dark {
-                color(1.0, 1.0, 1.0, 0.72)
+                color(1.0, 1.0, 1.0, 0.82)
             } else {
-                color(0.08, 0.08, 0.10, 0.72)
+                color(0.08, 0.08, 0.10, 0.82)
             };
 
             self.draw_lock_icon(
@@ -755,9 +916,9 @@ pub mod imp {
             if let Ok(tb) = rt.CreateSolidColorBrush(&text_primary, None) {
                 let tr = rect(
                     start_x + icon_sz + gap,
-                    row_cy - 16.0,
+                    row_cy - font_size * 0.95,
                     w - 8.0,
-                    row_cy + 16.0,
+                    row_cy + font_size * 0.95,
                 );
                 rt.DrawText(
                     &wide,
@@ -769,25 +930,28 @@ pub mod imp {
                 );
             }
 
-            // Signature FluentFlyout centered bottom indicator bar
-            let bar_w = if compact { 52.0 } else { 62.0 };
-            let bar_h = 4.0;
+            // Signature centered bottom indicator bar:
+            // ON: sleek wider vibrant accent pill; OFF: shorter soft pastel accent tint
+            let bar_w = if active {
+                (74.0 * k).clamp(46.0, w * 0.58)
+            } else {
+                (48.0 * k).clamp(32.0, w * 0.42)
+            };
+            let bar_h = (3.6 * k).clamp(3.0, 6.5);
             let bar_l = (w - bar_w) * 0.5;
-            let bar_t = h - if compact { 12.5 } else { 15.0 };
+            let bar_t = h - (10.5 * k).clamp(8.0, 18.0);
             let bar_col = if active {
                 accent
-            } else if is_dark {
-                color(1.0, 1.0, 1.0, 0.24)
             } else {
-                color(0.0, 0.0, 0.0, 0.22)
+                color(accent.r, accent.g, accent.b, if is_dark { 0.34 } else { 0.28 })
             };
 
             if let Ok(bb) = rt.CreateSolidColorBrush(&bar_col, None) {
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: rect(bar_l, bar_t, bar_l + bar_w, bar_t + bar_h),
-                        radiusX: 2.0,
-                        radiusY: 2.0,
+                        radiusX: bar_h * 0.5,
+                        radiusY: bar_h * 0.5,
                     },
                     &bb,
                 );
@@ -811,7 +975,6 @@ pub mod imp {
             let oy = cy - size * 0.5;
             let stroke = 1.85 * s;
 
-            // Rounded padlock body
             rt.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: rect(ox + 4.0 * s, oy + 10.5 * s, ox + 20.0 * s, oy + 21.0 * s),
@@ -823,7 +986,6 @@ pub mod imp {
                 &self.stroke_round,
             );
 
-            // Keyhole dot in center
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: pt(ox + 12.0 * s, oy + 15.8 * s),
@@ -833,7 +995,6 @@ pub mod imp {
                 &brush,
             );
 
-            // Shackle arch (closed or open)
             if let Ok(geo) = self.d2d_factory.CreatePathGeometry() {
                 if let Ok(sink) = geo.Open() {
                     sink.BeginFigure(pt(ox + 7.5 * s, oy + 10.5 * s), D2D1_FIGURE_BEGIN_HOLLOW);
@@ -859,8 +1020,8 @@ pub mod imp {
         }
 
         fn apply_slider_from_x(&mut self, dip_x: f32) {
-            let track_l = self.slider_rect.left + 6.0;
-            let track_r = self.slider_rect.right - 6.0;
+            let track_l = self.slider_rect.left + 4.0;
+            let track_r = self.slider_rect.right - 4.0;
             let width = (track_r - track_l).max(1.0);
             let frac = ((dip_x - track_l) / width).clamp(0.0, 1.0);
             let level = (frac * 100.0).round() as u32;
@@ -891,6 +1052,15 @@ pub mod imp {
 
         match msg {
             WM_ERASEBKGND => LRESULT(1),
+            WM_SETCURSOR => {
+                let edge = if st.resizing_edge != ResizeEdge::None {
+                    st.resizing_edge
+                } else {
+                    st.hover_edge
+                };
+                st.apply_cursor_for_edge(edge);
+                LRESULT(1)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
@@ -901,13 +1071,21 @@ pub mod imp {
             WM_TIMER => {
                 if wparam.0 == TIMER_AUTOHIDE {
                     let _ = KillTimer(hwnd, TIMER_AUTOHIDE);
-                    if !st.hovered && !st.dragging {
+                    if !st.hovered
+                        && !st.dragging_slider
+                        && st.resizing_edge == ResizeEdge::None
+                    {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                 }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
+                if st.resizing_edge != ResizeEdge::None {
+                    st.handle_edge_drag();
+                    return LRESULT(0);
+                }
+
                 let scale = st.dpi as f32 / 96.0;
                 let dip_x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let dip_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
@@ -925,13 +1103,26 @@ pub mod imp {
 
                 let was_hovered = st.hovered;
                 let was_hover_mute = st.hover_mute;
+                let prev_edge = st.hover_edge;
+
                 st.hovered = true;
-                st.hover_mute = point_in_rect(dip_x, dip_y, st.mute_rect);
+                st.hover_edge = if st.dragging_slider {
+                    ResizeEdge::None
+                } else {
+                    st.hit_test_edge(dip_x, dip_y)
+                };
+                st.hover_mute =
+                    st.hover_edge == ResizeEdge::None && point_in_rect(dip_x, dip_y, st.mute_rect);
                 let _ = KillTimer(hwnd, TIMER_AUTOHIDE);
 
-                if st.dragging {
+                if st.hover_edge != prev_edge {
+                    st.apply_cursor_for_edge(st.hover_edge);
+                }
+
+                if st.dragging_slider {
                     st.apply_slider_from_x(dip_x);
-                } else if !was_hovered || was_hover_mute != st.hover_mute {
+                } else if !was_hovered || was_hover_mute != st.hover_mute || prev_edge != st.hover_edge
+                {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
@@ -939,8 +1130,9 @@ pub mod imp {
             WM_MOUSELEAVE => {
                 st.hovered = false;
                 st.hover_mute = false;
+                st.hover_edge = ResizeEdge::None;
                 st.tracking_leave = false;
-                if !st.dragging {
+                if !st.dragging_slider && st.resizing_edge == ResizeEdge::None {
                     let dur = st.config.duration_ms.min(1000) as u32;
                     let _ = SetTimer(hwnd, TIMER_AUTOHIDE, dur, None);
                     let _ = InvalidateRect(hwnd, None, false);
@@ -948,15 +1140,26 @@ pub mod imp {
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                if matches!(st.content, Some(FlyoutContent::Volume(_))) {
-                    let scale = st.dpi as f32 / 96.0;
-                    let dip_x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                    let dip_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let scale = st.dpi as f32 / 96.0;
+                let dip_x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                let dip_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
 
+                let edge = st.hit_test_edge(dip_x, dip_y);
+                if edge != ResizeEdge::None {
+                    st.resizing_edge = edge;
+                    let _ = GetCursorPos(&mut st.resize_start_cursor);
+                    let _ = GetWindowRect(hwnd, &mut st.resize_start_rect);
+                    let _ = KillTimer(hwnd, TIMER_AUTOHIDE);
+                    let _ = SetCapture(hwnd);
+                    st.apply_cursor_for_edge(edge);
+                    return LRESULT(0);
+                }
+
+                if matches!(st.content, Some(FlyoutContent::Volume(_))) {
                     if point_in_rect(dip_x, dip_y, st.mute_rect) {
                         st.audio.toggle_mute();
                     } else if point_in_rect(dip_x, dip_y, st.slider_rect) {
-                        st.dragging = true;
+                        st.dragging_slider = true;
                         let _ = SetCapture(hwnd);
                         st.apply_slider_from_x(dip_x);
                     }
@@ -964,8 +1167,26 @@ pub mod imp {
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                if st.dragging {
-                    st.dragging = false;
+                if st.resizing_edge != ResizeEdge::None {
+                    st.resizing_edge = ResizeEdge::None;
+                    let _ = ReleaseCapture();
+
+                    // Persist new logical dimensions (normalized back to 100% scale base)
+                    let user_scale = (st.config.flyout_scale as f32 / 100.0).clamp(0.7, 1.8);
+                    let is_vol = matches!(st.content, Some(FlyoutContent::Volume(_)));
+                    let base_w = (st.logical_w / user_scale).round() as u16;
+                    let base_h = (st.logical_h / user_scale).round() as u16;
+                    (st.on_resize)(is_vol, base_w, base_h);
+
+                    if !st.hovered {
+                        let dur = st.config.duration_ms.min(1200) as u32;
+                        let _ = SetTimer(hwnd, TIMER_AUTOHIDE, dur, None);
+                    }
+                    return LRESULT(0);
+                }
+
+                if st.dragging_slider {
+                    st.dragging_slider = false;
                     let _ = ReleaseCapture();
                     if !st.hovered {
                         let dur = st.config.duration_ms.min(1000) as u32;
@@ -992,22 +1213,25 @@ pub mod imp {
     }
 
     fn flyout_dimensions(config: &AppConfig, content: &FlyoutContent) -> (f32, f32) {
+        let scale = (config.flyout_scale as f32 / 100.0).clamp(0.7, 1.8);
+        let compact_factor = if config.compact_mode { 0.88 } else { 1.0 };
+
         match content {
             FlyoutContent::Volume(_) => {
-                if config.compact_mode {
-                    (230.0, 48.0)
-                } else if config.volume_show_device_name {
-                    (272.0, 72.0)
+                let extra_h = if !config.compact_mode && config.volume_show_device_name {
+                    14.0
                 } else {
-                    (256.0, 58.0)
-                }
+                    0.0
+                };
+                let w = (config.volume_width as f32 * scale * compact_factor).clamp(160.0, 620.0);
+                let h = ((config.volume_height as f32 + extra_h) * scale * compact_factor)
+                    .clamp(38.0, 180.0);
+                (w, h)
             }
             FlyoutContent::LockKey(_) => {
-                if config.compact_mode {
-                    (202.0, 58.0)
-                } else {
-                    (228.0, 68.0)
-                }
+                let w = (config.lock_width as f32 * scale * compact_factor).clamp(140.0, 560.0);
+                let h = (config.lock_height as f32 * scale * compact_factor).clamp(40.0, 180.0);
+                (w, h)
             }
         }
     }
@@ -1235,7 +1459,6 @@ pub mod imp {
         x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
     }
 
-    // Keep text alignment import referenced if needed
     #[allow(dead_code)]
     const _CENTER: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT =
         DWRITE_TEXT_ALIGNMENT_CENTER;

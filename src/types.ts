@@ -21,6 +21,12 @@ export interface AppConfig {
   offsetY: number;
   durationMs: number;
   compactMode: boolean;
+  flyoutScale: number;
+  volumeWidth: number;
+  volumeHeight: number;
+  lockWidth: number;
+  lockHeight: number;
+  fontSize: number;
   enableAnimations: boolean;
   followCursorMonitor: boolean;
 

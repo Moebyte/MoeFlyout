@@ -420,6 +420,165 @@ export const SettingsView: React.FC = () => {
               </section>
 
               <section>
+                <div className="mb-2 flex items-center justify-between px-1">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                    {t.secSize}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void updateConfig({
+                        flyoutScale: 100,
+                        volumeWidth: 256,
+                        volumeHeight: 58,
+                        lockWidth: 212,
+                        lockHeight: 60,
+                        fontSize: 15,
+                      }).then(() => void invoke("preview_volume_flyout"));
+                    }}
+                    className="text-[11.5px] font-medium text-[#2563EB] hover:underline cursor-pointer dark:text-blue-400"
+                  >
+                    {t.resetSize}
+                  </button>
+                </div>
+                <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs dark:border-slate-800/80 dark:bg-slate-900/75">
+                  <SettingRow
+                    title={`${t.flyoutScale} (${config.flyoutScale}%)`}
+                    desc={t.flyoutScaleDesc}
+                    right={
+                      <input
+                        type="range"
+                        min={70}
+                        max={180}
+                        step={5}
+                        value={config.flyoutScale}
+                        onChange={(e) =>
+                          void updateConfig({
+                            flyoutScale: Number(e.target.value),
+                          }).then(() => void invoke("preview_volume_flyout"))
+                        }
+                        className="w-44 accent-[#2563EB] cursor-pointer"
+                      />
+                    }
+                  />
+                  <SettingRow
+                    borderTop
+                    title={`${t.volumeWidth} (${config.volumeWidth} px)`}
+                    right={
+                      <input
+                        type="range"
+                        min={180}
+                        max={520}
+                        step={4}
+                        value={config.volumeWidth}
+                        onChange={(e) =>
+                          void updateConfig({
+                            volumeWidth: Number(e.target.value),
+                          }).then(() => void invoke("preview_volume_flyout"))
+                        }
+                        className="w-44 accent-[#2563EB] cursor-pointer"
+                      />
+                    }
+                  />
+                  <SettingRow
+                    borderTop
+                    title={`${t.volumeHeight} (${config.volumeHeight} px)`}
+                    right={
+                      <input
+                        type="range"
+                        min={40}
+                        max={140}
+                        step={2}
+                        value={config.volumeHeight}
+                        onChange={(e) =>
+                          void updateConfig({
+                            volumeHeight: Number(e.target.value),
+                          }).then(() => void invoke("preview_volume_flyout"))
+                        }
+                        className="w-44 accent-[#2563EB] cursor-pointer"
+                      />
+                    }
+                  />
+                  <SettingRow
+                    borderTop
+                    title={`${t.lockWidth} (${config.lockWidth} px)`}
+                    right={
+                      <input
+                        type="range"
+                        min={160}
+                        max={480}
+                        step={4}
+                        value={config.lockWidth}
+                        onChange={(e) =>
+                          void updateConfig({
+                            lockWidth: Number(e.target.value),
+                          }).then(() =>
+                            void invoke("preview_lock_flyout", {
+                              key: "capsLock",
+                              isOn: true,
+                            }),
+                          )
+                        }
+                        className="w-44 accent-[#2563EB] cursor-pointer"
+                      />
+                    }
+                  />
+                  <SettingRow
+                    borderTop
+                    title={`${t.lockHeight} (${config.lockHeight} px)`}
+                    right={
+                      <input
+                        type="range"
+                        min={44}
+                        max={140}
+                        step={2}
+                        value={config.lockHeight}
+                        onChange={(e) =>
+                          void updateConfig({
+                            lockHeight: Number(e.target.value),
+                          }).then(() =>
+                            void invoke("preview_lock_flyout", {
+                              key: "capsLock",
+                              isOn: true,
+                            }),
+                          )
+                        }
+                        className="w-44 accent-[#2563EB] cursor-pointer"
+                      />
+                    }
+                  />
+                  <SettingRow
+                    borderTop
+                    title={`${t.fontSize} (${config.fontSize} px)`}
+                    desc={t.fontSizeDesc}
+                    right={
+                      <input
+                        type="range"
+                        min={10}
+                        max={28}
+                        step={1}
+                        value={config.fontSize}
+                        onChange={(e) =>
+                          void updateConfig({
+                            fontSize: Number(e.target.value),
+                          }).then(() =>
+                            void invoke("preview_lock_flyout", {
+                              key: "capsLock",
+                              isOn: true,
+                            }),
+                          )
+                        }
+                        className="w-44 accent-[#2563EB] cursor-pointer"
+                      />
+                    }
+                  />
+                  <div className="border-t border-slate-100 px-5 py-2.5 text-[11px] text-slate-400 dark:border-slate-800/80 dark:text-slate-500">
+                    {t.sizeDragTip}
+                  </div>
+                </div>
+              </section>
+
+              <section>
                 <div className="mb-2 px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
                   {t.secBehavior}
                 </div>

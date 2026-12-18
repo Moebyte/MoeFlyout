@@ -300,7 +300,20 @@ pub mod imp {
                 .store(daemon_hwnd.0 as u64, Ordering::SeqCst);
 
             let sys_theme = theme::get_system_theme();
-            let Ok(flyout) = NativeFlyout::new(audio, initial_config, sys_theme) else {
+            let core_resize = Arc::clone(&core);
+            let on_resize = Box::new(move |is_vol: bool, new_w: u16, new_h: u16| {
+                let mut cfg = core_resize.config.write();
+                if is_vol {
+                    cfg.volume_width = new_w;
+                    cfg.volume_height = new_h;
+                } else {
+                    cfg.lock_width = new_w;
+                    cfg.lock_height = new_h;
+                }
+                cfg.sanitize();
+                let _ = cfg.save();
+            });
+            let Ok(flyout) = NativeFlyout::new(audio, initial_config, sys_theme, on_resize) else {
                 return;
             };
             let tray = NativeTray::new(daemon_hwnd);

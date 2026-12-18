@@ -27,6 +27,18 @@ pub struct AppConfig {
     pub duration_ms: u64,
     #[serde(default)]
     pub compact_mode: bool,
+    #[serde(default = "default_flyout_scale")]
+    pub flyout_scale: u16,
+    #[serde(default = "default_volume_width")]
+    pub volume_width: u16,
+    #[serde(default = "default_volume_height")]
+    pub volume_height: u16,
+    #[serde(default = "default_lock_width")]
+    pub lock_width: u16,
+    #[serde(default = "default_lock_height")]
+    pub lock_height: u16,
+    #[serde(default = "default_font_size")]
+    pub font_size: u16,
     #[serde(default = "default_true")]
     pub enable_animations: bool,
     #[serde(default)]
@@ -85,6 +97,30 @@ fn default_scroll_step() -> u8 {
     2
 }
 
+fn default_flyout_scale() -> u16 {
+    100
+}
+
+fn default_volume_width() -> u16 {
+    256
+}
+
+fn default_volume_height() -> u16 {
+    58
+}
+
+fn default_lock_width() -> u16 {
+    212
+}
+
+fn default_lock_height() -> u16 {
+    60
+}
+
+fn default_font_size() -> u16 {
+    15
+}
+
 fn default_true() -> bool {
     true
 }
@@ -102,6 +138,12 @@ impl Default for AppConfig {
             offset_y: default_offset_y(),
             duration_ms: default_duration_ms(),
             compact_mode: false,
+            flyout_scale: default_flyout_scale(),
+            volume_width: default_volume_width(),
+            volume_height: default_volume_height(),
+            lock_width: default_lock_width(),
+            lock_height: default_lock_height(),
+            font_size: default_font_size(),
             enable_animations: true,
             follow_cursor_monitor: false,
             volume_enabled: true,
@@ -163,6 +205,12 @@ impl AppConfig {
         self.offset_x = self.offset_x.clamp(-500, 500);
         self.offset_y = self.offset_y.clamp(-500, 500);
         self.volume_scroll_step = self.volume_scroll_step.clamp(1, 20);
+        self.flyout_scale = self.flyout_scale.clamp(70, 180);
+        self.volume_width = self.volume_width.clamp(180, 520);
+        self.volume_height = self.volume_height.clamp(40, 140);
+        self.lock_width = self.lock_width.clamp(160, 480);
+        self.lock_height = self.lock_height.clamp(44, 140);
+        self.font_size = self.font_size.clamp(10, 28);
         if self.update_repo.trim().is_empty() {
             self.update_repo = default_update_repo();
         }
