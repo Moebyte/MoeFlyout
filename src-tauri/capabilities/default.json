@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for MoeFlyout flyout and settings windows",
-  "windows": ["flyout", "settings"],
+  "description": "Default capability for MoeFlyout on-demand settings window",
+  "windows": ["settings"],
   "permissions": [
     "core:default"
   ]

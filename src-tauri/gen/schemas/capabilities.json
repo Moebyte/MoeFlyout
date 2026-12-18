@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capabilities for MoeFlyout flyout and settings windows","local":true,"windows":["flyout","settings"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"Default capability for MoeFlyout on-demand settings window","local":true,"windows":["settings"],"permissions":["core:default"]}}
