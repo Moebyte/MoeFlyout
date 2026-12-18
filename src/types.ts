@@ -18,6 +18,7 @@ export interface AppConfig {
   autoStart: boolean;
   elevatedAutoStart: boolean;
   updateRepo: string;
+  updateMirror: string;
 
   flyoutPosition: FlyoutPosition;
   offsetX: number;

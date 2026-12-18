@@ -141,30 +141,39 @@ fn consume_ui_nav(state: tauri::State<'_, UiState>) -> Option<UiNavRequest> {
 }
 
 #[tauri::command]
-fn download_and_install_update(
-    app: tauri::AppHandle,
+async fn download_and_install_update(
     state: tauri::State<'_, UiState>,
     asset_url: String,
     sha256sums_url: Option<String>,
     asset_name: String,
     is_portable: bool,
+    mirror_prefix: Option<String>,
 ) -> Result<UpdateInstallResult, String> {
-    let result = updater::download_verify_and_prepare(
-        &asset_url,
-        sha256sums_url.as_deref(),
-        &asset_name,
-        is_portable,
-    )?;
+    let ipc = state.ipc.clone();
+    let mirror = mirror_prefix.unwrap_or_default();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        updater::download_verify_and_prepare(
+            &asset_url,
+            sha256sums_url.as_deref(),
+            &asset_name,
+            is_portable,
+            &mirror,
+        )
+    })
+    .await
+    .map_err(|e| format!("Updater task failed: {e}"))??;
 
     if result.launched {
-        // Gracefully exit daemon & UI so the NSIS installer can replace moeflyout.exe cleanly
-        if let Some(ref ipc) = state.ipc {
-            let _ = ipc.call(IpcCommand::ShutdownDaemon);
-        }
-        let app_clone = app.clone();
+        // Return Ok(result) to WebView first, then gracefully exit daemon & --ui
+        // without relying on WebView2 app.exit(0) which can deadlock on Windows.
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(350));
-            app_clone.exit(0);
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            if let Some(ref client) = ipc {
+                let _ = client.call(IpcCommand::ShutdownDaemon);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::process::exit(0);
         });
     }
 

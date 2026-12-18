@@ -1,5 +1,6 @@
 //! Zero-dependency pure-Rust SHA-256 verifier + native Windows WinHTTP HTTPS downloader
-//! for verified one-click updates from GitHub Releases.
+//! with explicit timeouts, optional mirror prefix support, and detached self-update handoff
+//! (both NSIS installer and seamless Portable ZIP upgrade + relaunch).
 
 use serde::Serialize;
 
@@ -132,6 +133,22 @@ pub fn validate_release_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Applies an optional HTTPS mirror prefix (e.g. `https://gh-proxy.com`) to a validated GitHub URL.
+pub fn build_download_url(raw_github_url: &str, mirror_prefix: &str) -> Result<String, String> {
+    validate_release_url(raw_github_url)?;
+    let prefix = mirror_prefix.trim().trim_end_matches('/');
+    if prefix.is_empty() {
+        return Ok(raw_github_url.trim().to_string());
+    }
+    if !prefix.starts_with("https://") {
+        return Err("Mirror prefix must start with https://".to_string());
+    }
+    if prefix.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | '|' | '`')) {
+        return Err("Mirror prefix contains invalid characters".to_string());
+    }
+    Ok(format!("{prefix}/{}", raw_github_url.trim()))
+}
+
 #[cfg(windows)]
 pub fn download_bytes_https(url: &str) -> Result<Vec<u8>, String> {
     use std::ffi::c_void;
@@ -139,8 +156,9 @@ pub fn download_bytes_https(url: &str) -> Result<Vec<u8>, String> {
     use windows::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
         WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, ICU_DECODE, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpSendRequest, WinHttpSetTimeouts, ICU_DECODE, URL_COMPONENTS,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
     };
 
     unsafe {
@@ -173,6 +191,9 @@ pub fn download_bytes_https(url: &str) -> Result<Vec<u8>, String> {
         if session.is_null() {
             return Err("WinHttpOpen failed".to_string());
         }
+
+        // Strict timeouts (resolve 10s, connect 10s, send 15s, receive 30s) so downloads never hang
+        let _ = WinHttpSetTimeouts(session, 10_000, 10_000, 15_000, 30_000);
 
         let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), comps.nPort, 0);
         if conn.is_null() {
@@ -253,35 +274,150 @@ pub fn download_bytes_https(_url: &str) -> Result<Vec<u8>, String> {
     Err("Native WinHTTP updater is only supported on Windows".to_string())
 }
 
+#[cfg(windows)]
+fn spawn_detached_apply_script(
+    downloaded_file: &std::path::Path,
+    is_portable: bool,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+    let target_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Failed to locate app directory".to_string())?;
+
+    let script_path = std::env::temp_dir()
+        .join("MoeFlyout-Update")
+        .join("apply_update.ps1");
+
+    // Escape single quotes for PowerShell single-quoted literals
+    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
+    let dl_str = esc(downloaded_file);
+    let dir_str = esc(target_dir);
+    let exe_str = esc(&current_exe);
+
+    let script = if is_portable {
+        format!(
+            r#"$ErrorActionPreference = 'Stop'
+$zipPath = '{dl_str}'
+$targetDir = '{dir_str}'
+$targetExe = '{exe_str}'
+
+# 1. Wait cleanly for all old MoeFlyout processes to exit (force after 6s to avoid infinite hang)
+for ($i = 0; $i -lt 24; $i++) {{
+    $running = Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue
+    if (-not $running) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 350
+
+# 2. Extract verified portable ZIP and replace binaries while preserving config.toml & portable.txt
+$extractDir = Join-Path (Split-Path $zipPath) 'extracted'
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
+Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+foreach ($name in @('moeflyout.exe', 'README.md', 'LICENSE')) {{
+    $src = Join-Path $extractDir $name
+    if (Test-Path $src) {{
+        Copy-Item -Path $src -Destination (Join-Path $targetDir $name) -Force
+    }}
+}}
+
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
+if (Test-Path $targetExe) {{
+    Start-Process -FilePath $targetExe -WorkingDirectory $targetDir
+}}
+"#
+        )
+    } else {
+        format!(
+            r#"$ErrorActionPreference = 'SilentlyContinue'
+$installer = '{dl_str}'
+
+# 1. Wait cleanly for all old MoeFlyout processes to exit before launching NSIS setup
+for ($i = 0; $i -lt 24; $i++) {{
+    $running = Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue
+    if (-not $running) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+
+# 2. Launch verified NSIS installer cleanly with zero file-lock conflicts
+if (Test-Path $installer) {{
+    Start-Process -FilePath $installer
+}}
+"#
+        )
+    };
+
+    // Write UTF-8 with BOM so Windows PowerShell 5.1 reads non-ASCII paths cleanly.
+    let mut script_bytes = vec![0xEF, 0xBB, 0xBF];
+    script_bytes.extend_from_slice(script.as_bytes());
+    std::fs::write(&script_path, script_bytes)
+        .map_err(|e| format!("Failed to write update helper script: {e}"))?;
+
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script_path)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn detached updater helper: {e}"))?;
+
+    Ok(())
+}
+
 pub fn download_verify_and_prepare(
     asset_url: &str,
     sha256sums_url: Option<&str>,
     asset_name: &str,
     is_portable: bool,
+    mirror_prefix: &str,
 ) -> Result<UpdateInstallResult, String> {
-    validate_release_url(asset_url)?;
-    if let Some(sums_url) = sha256sums_url {
-        validate_release_url(sums_url)?;
-    }
+    let resolved_asset_url = build_download_url(asset_url, mirror_prefix)?;
+    let resolved_sums_url = match sha256sums_url {
+        Some(u) => Some(build_download_url(u, mirror_prefix)?),
+        None => None,
+    };
 
-    // Sanitize filename to prevent path traversal
     let safe_name = std::path::Path::new(asset_name)
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| "Invalid asset filename".to_string())?;
 
-    let bytes = download_bytes_https(asset_url)?;
+    let bytes = download_bytes_https(&resolved_asset_url)?;
     let actual_hash = sha256_hex(&bytes);
 
-    if let Some(sums_url) = sha256sums_url {
-        let sums_bytes = download_bytes_https(sums_url)?;
-        let sums_text = String::from_utf8_lossy(&sums_bytes);
-        if let Some(expected) = parse_sha256sums(&sums_text, safe_name) {
-            if actual_hash != expected {
-                return Err(format!(
-                    "SHA-256 verification failed! Expected {expected}, got {actual_hash}"
-                ));
+    if let Some(sums_url) = resolved_sums_url {
+        // Prefer direct GitHub SHA256SUMS.txt if mirror fails, or vice versa
+        let sums_bytes = download_bytes_https(&sums_url).or_else(|_| {
+            if let Some(orig) = sha256sums_url {
+                download_bytes_https(orig)
+            } else {
+                Err("Failed to download SHA256SUMS.txt".to_string())
             }
+        })?;
+        let sums_text = String::from_utf8_lossy(&sums_bytes);
+        let expected = parse_sha256sums(&sums_text, safe_name).ok_or_else(|| {
+            format!("SHA256SUMS.txt does not contain an entry for {safe_name}")
+        })?;
+        if actual_hash != expected {
+            return Err(format!(
+                "SHA-256 verification failed! Expected {expected}, got {actual_hash}"
+            ));
         }
     }
 
@@ -292,33 +428,20 @@ pub fn download_verify_and_prepare(
 
     let saved_path = dest.to_string_lossy().to_string();
 
-    if !is_portable && safe_name.to_ascii_lowercase().ends_with(".exe") {
-        #[cfg(windows)]
-        {
-            std::process::Command::new(&dest)
-                .spawn()
-                .map_err(|e| format!("Failed to launch installer: {e}"))?;
-        }
-        Ok(UpdateInstallResult {
-            launched: true,
-            verified_sha256: actual_hash,
-            saved_path,
-            message: "SHA-256 verified and installer launched.".to_string(),
-        })
-    } else {
-        #[cfg(windows)]
-        {
-            let _ = std::process::Command::new("explorer.exe")
-                .args(["/select,", &saved_path])
-                .spawn();
-        }
-        Ok(UpdateInstallResult {
-            launched: false,
-            verified_sha256: actual_hash,
-            saved_path,
-            message: "SHA-256 verified. Downloaded portable ZIP revealed in Explorer.".to_string(),
-        })
-    }
+    #[cfg(windows)]
+    spawn_detached_apply_script(&dest, is_portable)?;
+
+    Ok(UpdateInstallResult {
+        launched: true,
+        verified_sha256: actual_hash,
+        saved_path,
+        message: if is_portable {
+            "SHA-256 verified! Exiting old process to apply portable update and relaunch..."
+                .to_string()
+        } else {
+            "SHA-256 verified! Exiting old process and launching installer...".to_string()
+        },
+    })
 }
 
 #[cfg(test)]
@@ -360,8 +483,23 @@ a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2  MoeFlyout_0.3.
 
     #[test]
     fn rejects_untrusted_update_hosts() {
-        assert!(validate_release_url("https://github.com/Moebyte/MoeFlyout/releases/download/v0.3.0/app.exe").is_ok());
+        assert!(validate_release_url(
+            "https://github.com/Moebyte/MoeFlyout/releases/download/v0.3.0/app.exe"
+        )
+        .is_ok());
         assert!(validate_release_url("https://evil.example.com/app.exe").is_err());
         assert!(validate_release_url("http://github.com/Moebyte/MoeFlyout/app.exe").is_err());
+    }
+
+    #[test]
+    fn mirror_prefix_validation_and_joining() {
+        let raw = "https://github.com/Moebyte/MoeFlyout/releases/download/v0.3.1/app.zip";
+        assert_eq!(build_download_url(raw, "").unwrap(), raw);
+        assert_eq!(
+            build_download_url(raw, "https://gh-proxy.com/").unwrap(),
+            format!("https://gh-proxy.com/{raw}")
+        );
+        assert!(build_download_url(raw, "http://insecure.proxy").is_err());
+        assert!(build_download_url(raw, "https://bad.proxy & calc").is_err());
     }
 }

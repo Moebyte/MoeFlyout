@@ -104,6 +104,7 @@ pub mod imp {
         daemon_hwnd: AtomicU64,
         last_volume_emit_ms: AtomicU64,
         startup_ready: AtomicBool,
+        shutting_down_for_update: AtomicBool,
         ui_child: Mutex<Option<Child>>,
         pending_ui_nav: Mutex<Option<UiNavRequest>>,
         ipc_port: u16,
@@ -270,6 +271,7 @@ pub mod imp {
             daemon_hwnd: AtomicU64::new(0),
             last_volume_emit_ms: AtomicU64::new(0),
             startup_ready: AtomicBool::new(false),
+            shutting_down_for_update: AtomicBool::new(false),
             ui_child: Mutex::new(None),
             pending_ui_nav: Mutex::new(None),
             ipc_port,
@@ -444,8 +446,10 @@ pub mod imp {
                 DispatchMessageW(&msg);
             }
 
-            if let Some(mut child) = core.ui_child.lock().take() {
-                let _ = child.kill();
+            if !core.shutting_down_for_update.load(Ordering::SeqCst) {
+                if let Some(mut child) = core.ui_child.lock().take() {
+                    let _ = child.kill();
+                }
             }
             SetWindowLongPtrW(daemon_hwnd, GWLP_USERDATA, 0);
         }
@@ -542,6 +546,7 @@ pub mod imp {
                 serde_json::to_value(nav).map_err(|e| e.to_string())
             }
             IpcCommand::ShutdownDaemon => {
+                core.shutting_down_for_update.store(true, Ordering::SeqCst);
                 core.request_shutdown();
                 Ok(serde_json::Value::Null)
             }

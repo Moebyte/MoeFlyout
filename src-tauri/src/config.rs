@@ -17,6 +17,8 @@ pub struct AppConfig {
     pub elevated_auto_start: bool,
     #[serde(default = "default_update_repo")]
     pub update_repo: String,
+    #[serde(default)]
+    pub update_mirror: String,
 
     // Flyout appearance & placement
     #[serde(default = "default_position")]
@@ -160,6 +162,7 @@ impl Default for AppConfig {
             auto_start: false,
             elevated_auto_start: false,
             update_repo: default_update_repo(),
+            update_mirror: String::new(),
             flyout_position: default_position(),
             offset_x: 0,
             offset_y: default_offset_y(),
@@ -247,6 +250,7 @@ impl AppConfig {
         if self.update_repo.trim().is_empty() {
             self.update_repo = default_update_repo();
         }
+        self.update_mirror = self.update_mirror.trim().trim_end_matches('/').to_string();
         if !matches!(
             self.flyout_position.as_str(),
             "top-left"

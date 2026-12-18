@@ -78,6 +78,7 @@ export const AboutPage: React.FC<Props> = ({
   const [repoDraft, setRepoDraft] = useState(
     config.updateRepo || "Moebyte/MoeFlyout",
   );
+  const [mirrorDraft, setMirrorDraft] = useState(config.updateMirror || "");
   const [updateState, setUpdateState] = useState<UpdateResult>({
     status: "idle",
   });
@@ -86,6 +87,10 @@ export const AboutPage: React.FC<Props> = ({
   useEffect(() => {
     setRepoDraft(config.updateRepo || "Moebyte/MoeFlyout");
   }, [config.updateRepo]);
+
+  useEffect(() => {
+    setMirrorDraft(config.updateMirror || "");
+  }, [config.updateMirror]);
 
   useEffect(() => {
     invoke<RuntimeInfo>("get_runtime_info")
@@ -105,7 +110,7 @@ export const AboutPage: React.FC<Props> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoCheckToken, runtime]);
 
-  const currentVersion = runtime?.version || "0.3.0";
+  const currentVersion = runtime?.version || "0.3.1";
   const repoSlug = (config.updateRepo || "Moebyte/MoeFlyout").trim();
 
   const openUrl = (url: string) => {
@@ -117,7 +122,11 @@ export const AboutPage: React.FC<Props> = ({
       .trim()
       .replace(/^https?:\/\/github\.com\//i, "")
       .replace(/\/+$/, "");
-    void onUpdate({ updateRepo: cleaned || "Moebyte/MoeFlyout" });
+    const cleanedMirror = mirrorDraft.trim().replace(/\/+$/, "");
+    void onUpdate({
+      updateRepo: cleaned || "Moebyte/MoeFlyout",
+      updateMirror: cleanedMirror,
+    });
   };
 
   const handleCheckUpdate = async () => {
@@ -232,6 +241,10 @@ export const AboutPage: React.FC<Props> = ({
     const prev = { ...updateState };
     setUpdateState({ ...prev, status: "installing" });
     try {
+      const cleanedMirror = mirrorDraft.trim().replace(/\/+$/, "");
+      if (cleanedMirror !== (config.updateMirror || "").trim()) {
+        await onUpdate({ updateMirror: cleanedMirror });
+      }
       const res = await invoke<UpdateInstallResult>(
         "download_and_install_update",
         {
@@ -239,6 +252,7 @@ export const AboutPage: React.FC<Props> = ({
           sha256sumsUrl: updateState.sha256Url ?? null,
           assetName: updateState.assetName,
           isPortable: runtime?.isPortable ?? false,
+          mirrorPrefix: cleanedMirror || null,
         },
       );
       setUpdateState({
@@ -246,9 +260,7 @@ export const AboutPage: React.FC<Props> = ({
         status: "installed",
         message:
           lang === "zh"
-            ? `SHA-256 校验通过 (${res.verifiedSha256.slice(0, 12)}…)，${
-                res.launched ? "已启动安装程序" : "已在资源管理器中定位便携包"
-              }`
+            ? `SHA-256 校验通过 (${res.verifiedSha256.slice(0, 12)}…)，正在退出旧进程并自动应用新版...`
             : res.message,
       });
     } catch (err) {
@@ -409,24 +421,38 @@ export const AboutPage: React.FC<Props> = ({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
-          <span className="text-xs text-slate-500 dark:text-slate-400">
-            {t.about.repoLabel}
-          </span>
-          <input
-            type="text"
-            value={repoDraft}
-            onChange={(e) => setRepoDraft(e.target.value)}
-            placeholder="owner/repo (Moebyte/MoeFlyout)"
-            className="min-w-[200px] flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs text-slate-800 outline-none focus:border-[#2563EB] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-          />
-          <button
-            type="button"
-            onClick={handleSaveRepo}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-          >
-            {t.about.saveRepo}
-          </button>
+        <div className="space-y-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="w-16 shrink-0 text-xs text-slate-500 dark:text-slate-400">
+              {t.about.repoLabel}
+            </span>
+            <input
+              type="text"
+              value={repoDraft}
+              onChange={(e) => setRepoDraft(e.target.value)}
+              placeholder="owner/repo (Moebyte/MoeFlyout)"
+              className="min-w-[200px] flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs text-slate-800 outline-none focus:border-[#2563EB] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            />
+            <button
+              type="button"
+              onClick={handleSaveRepo}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              {t.about.saveRepo}
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="w-16 shrink-0 text-xs text-slate-500 dark:text-slate-400">
+              {t.about.mirrorLabel}
+            </span>
+            <input
+              type="text"
+              value={mirrorDraft}
+              onChange={(e) => setMirrorDraft(e.target.value)}
+              placeholder={t.about.mirrorPlaceholder}
+              className="min-w-[200px] flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs text-slate-800 outline-none focus:border-[#2563EB] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            />
+          </div>
         </div>
       </div>
 
