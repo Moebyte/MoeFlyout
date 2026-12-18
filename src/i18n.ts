@@ -1,0 +1,231 @@
+import type { FlyoutPosition, Language, LockKeyKind } from "./types";
+
+const zh = {
+  appName: "MoeFlyout",
+  appTagline: "轻量级 Windows Fluent 2 音量与锁定键弹窗",
+  navGeneral: "常规与外观",
+  navPlacement: "弹窗与位置",
+  navFeatures: "音量与锁定键",
+  navAbout: "关于与更新",
+
+  saved: "已自动保存",
+  on: "开启",
+  off: "关闭",
+  muted: "已静音",
+  portableMode: "绿色便携版",
+  installedMode: "安装版",
+
+  secAppearance: "外观与语言",
+  language: "界面语言",
+  languageDesc: "切换设置界面与弹窗提示语言（托盘菜单重启后生效）",
+  theme: "颜色模式",
+  themeDesc: "选择弹窗与设置窗口的深浅色主题",
+  themeSystem: "跟随系统",
+  themeDark: "深色",
+  themeLight: "浅色",
+  followAccent: "跟随系统主题色",
+  followAccentDesc: "同步 Windows 个性化主题色用于滑块与指示条",
+
+  secStartup: "系统集成",
+  autoStart: "开机自动启动",
+  autoStartDesc: "登录 Windows 时静默在系统托盘运行 MoeFlyout",
+
+  secPosition: "弹窗位置",
+  positionLabel: "屏幕停靠位置",
+  positionDesc: "选择弹窗在工作区中的显示方位",
+  offsetX: "水平偏移",
+  offsetY: "垂直偏移",
+  followCursorMonitor: "跟随鼠标所在显示器",
+  followCursorMonitorDesc: "多屏环境下在当前鼠标所在的屏幕上弹出",
+
+  secBehavior: "显示与动效",
+  duration: "停留时长",
+  durationDesc: "无操作后自动隐藏前的等待时间（悬停时自动暂停倒计时）",
+  compactMode: "紧凑模式",
+  compactModeDesc: "使用更小巧精致的弹窗尺寸",
+  enableAnimations: "平滑过渡动画",
+  enableAnimationsDesc: "开启 Fluent 2 弹性进出动效",
+
+  secVolume: "音量弹窗",
+  volumeEnabled: "启用音量弹窗",
+  volumeEnabledDesc: "通过快捷键、滚轮或系统混音器调节音量时自动弹出",
+  interceptVolumeKeys: "屏蔽 Windows 原生音量弹窗",
+  interceptVolumeKeysDesc: "接管键盘音量加减与静音键，避免同时弹出两个音量条",
+  volumeShowDevice: "显示输出设备名称",
+  volumeShowDeviceDesc: "在音量条上方显示当前默认播放设备（关闭为极简单行样式）",
+  volumeScrollStep: "调节步长",
+  volumeScrollStepDesc: "键盘音量键与悬停滚轮每次调节的音量百分比",
+  previewVolume: "预览音量弹窗",
+
+  secLockKeys: "锁定键弹窗",
+  lockKeysEnabled: "启用锁定键提示",
+  lockKeysEnabledDesc: "按下键盘锁定键时即时显示开关状态",
+  lockCaps: "Caps Lock（大写锁定）",
+  lockNum: "Num Lock（数字锁定）",
+  lockScroll: "Scroll Lock（滚动锁定）",
+  lockInsert: "Insert（插入/改写键）",
+  lockOnlyWhenOn: "仅在开启时弹出",
+  lockOnlyWhenOnDesc: "关闭锁定键时不显示弹窗，减少打扰",
+  previewCapsOn: "预览 大写锁定 开启",
+  previewCapsOff: "预览 大写锁定 关闭",
+  previewNumOn: "预览 数字锁定 开启",
+  previewInsert: "预览 Insert 键",
+
+  about: {
+    title: "关于与更新",
+    subtitle: "版本信息、发行模式与 GitHub 在线更新检查",
+    tagline: "轻量级 Windows 10/11 Fluent 2 音量与锁定键现代弹窗",
+    homepage: "GitHub 主页",
+    publisherTitle: "Moebyte 出品",
+    publisherSub: "专注原生性能与克制美学的 Windows 轻量工具套件",
+    updateTitle: "检查新版本",
+    updateDesc: "通过 GitHub Releases API 检查最新正式发行版",
+    checkBtn: "检查更新",
+    checking: "正在检查...",
+    upToDate: (v: string) => `当前已是最新版本 (v${v})`,
+    foundNew: (v: string) => `发现新版本 ${v}`,
+    goDownload: "前往下载",
+    repoLabel: "更新仓库",
+    saveRepo: "保存",
+    creditsTitle: "致谢与开源协议",
+    creditsBody1: "本项目采用 MIT 协议独立以 Rust + Tauri v2 编写，交互形态致敬优秀开源项目 ",
+    creditsBody2: "。无额外驱动，原生调用 Core Audio 与低级键盘钩子，不抢占前台焦点。",
+    tip: "提示：左键点击托盘图标可快速预览音量弹窗，双击托盘图标可打开设置。",
+  },
+
+  positions: {
+    "top-left": "左上",
+    "top-center": "中上",
+    "top-right": "右上",
+    "bottom-left": "左下",
+    "bottom-center": "中下",
+    "bottom-right": "右下",
+  } as Record<FlyoutPosition, string>,
+
+  lockFlyoutText: (key: LockKeyKind, isOn: boolean) => {
+    if (key === "insert") return "Insert 键已按下";
+    const names: Record<Exclude<LockKeyKind, "insert">, string> = {
+      capsLock: "大写锁定",
+      numLock: "数字锁定",
+      scrollLock: "滚动锁定",
+    };
+    return `${names[key]} ${isOn ? "开启" : "关闭"}`;
+  },
+};
+
+const en: typeof zh = {
+  appName: "MoeFlyout",
+  appTagline: "Lightweight Fluent 2 Volume & Lock Keys Flyout for Windows",
+  navGeneral: "General",
+  navPlacement: "Placement",
+  navFeatures: "Volume & Locks",
+  navAbout: "About & Updates",
+
+  saved: "Saved",
+  on: "ON",
+  off: "OFF",
+  muted: "Muted",
+  portableMode: "Portable",
+  installedMode: "Installed",
+
+  secAppearance: "Appearance & Language",
+  language: "Language",
+  languageDesc: "Switch UI language (tray menu updates after restart)",
+  theme: "Color Mode",
+  themeDesc: "Choose light or dark theme for flyouts and settings",
+  themeSystem: "System",
+  themeDark: "Dark",
+  themeLight: "Light",
+  followAccent: "Follow Windows Accent Color",
+  followAccentDesc: "Sync slider and indicator bar with your Windows accent",
+
+  secStartup: "System",
+  autoStart: "Launch at Startup",
+  autoStartDesc: "Start MoeFlyout silently in the system tray on sign-in",
+
+  secPosition: "Flyout Position",
+  positionLabel: "Screen Alignment",
+  positionDesc: "Choose where the flyout appears on your desktop",
+  offsetX: "Horizontal Offset",
+  offsetY: "Vertical Offset",
+  followCursorMonitor: "Follow Cursor Monitor",
+  followCursorMonitorDesc: "Show flyout on the display where your mouse cursor is",
+
+  secBehavior: "Display & Motion",
+  duration: "Display Duration",
+  durationDesc: "Auto-hide timeout (pauses automatically while hovered)",
+  compactMode: "Compact Mode",
+  compactModeDesc: "Use a sleeker, smaller flyout footprint",
+  enableAnimations: "Smooth Animations",
+  enableAnimationsDesc: "Enable Fluent 2 entrance and exit transitions",
+
+  secVolume: "Volume Flyout",
+  volumeEnabled: "Enable Volume Flyout",
+  volumeEnabledDesc: "Show modern volume HUD when system volume changes",
+  interceptVolumeKeys: "Hide Windows Native Volume OSD",
+  interceptVolumeKeysDesc: "Intercept hardware volume keys so only MoeFlyout appears",
+  volumeShowDevice: "Show Audio Device Name",
+  volumeShowDeviceDesc: "Display playback device above slider (off for minimal bar)",
+  volumeScrollStep: "Volume Step",
+  volumeScrollStepDesc: "Volume delta for hardware keys and mouse wheel scroll",
+  previewVolume: "Preview Volume",
+
+  secLockKeys: "Lock Keys Flyout",
+  lockKeysEnabled: "Enable Lock Keys Flyout",
+  lockKeysEnabledDesc: "Show toggle status when pressing keyboard lock keys",
+  lockCaps: "Caps Lock",
+  lockNum: "Num Lock",
+  lockScroll: "Scroll Lock",
+  lockInsert: "Insert Key",
+  lockOnlyWhenOn: "Show Only When Turned On",
+  lockOnlyWhenOnDesc: "Suppress the flyout when turning a lock key off",
+  previewCapsOn: "Preview Caps ON",
+  previewCapsOff: "Preview Caps OFF",
+  previewNumOn: "Preview Num ON",
+  previewInsert: "Preview Insert",
+
+  about: {
+    title: "About & Updates",
+    subtitle: "Version info, distribution mode, and GitHub release checks",
+    tagline: "Lightweight Windows 10/11 Fluent 2 Volume & Lock Keys Flyout",
+    homepage: "GitHub",
+    publisherTitle: "Crafted by Moebyte",
+    publisherSub: "Native performance & restrained aesthetics for Windows utilities",
+    updateTitle: "Check for Updates",
+    updateDesc: "Query latest published release via GitHub Releases API",
+    checkBtn: "Check Now",
+    checking: "Checking...",
+    upToDate: (v: string) => `You're up to date (v${v})`,
+    foundNew: (v: string) => `New version ${v} available`,
+    goDownload: "Download",
+    repoLabel: "Release Repo",
+    saveRepo: "Save",
+    creditsTitle: "Credits & License",
+    creditsBody1: "Clean-room MIT rewrite in Rust + Tauri v2, inspired by ",
+    creditsBody2: ". Driver-free native Core Audio & low-level keyboard hook that never steals focus.",
+    tip: "Tip: Left-click the tray icon to preview volume; double-click to open settings.",
+  },
+
+  positions: {
+    "top-left": "Top Left",
+    "top-center": "Top Center",
+    "top-right": "Top Right",
+    "bottom-left": "Bottom Left",
+    "bottom-center": "Bottom Center",
+    "bottom-right": "Bottom Right",
+  },
+
+  lockFlyoutText: (key: LockKeyKind, isOn: boolean) => {
+    if (key === "insert") return "Insert Pressed";
+    const names: Record<Exclude<LockKeyKind, "insert">, string> = {
+      capsLock: "Caps Lock",
+      numLock: "Num Lock",
+      scrollLock: "Scroll Lock",
+    };
+    return `${names[key]} ${isOn ? "ON" : "OFF"}`;
+  },
+};
+
+export function getText(lang: Language) {
+  return lang === "en" ? en : zh;
+}

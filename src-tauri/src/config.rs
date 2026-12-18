@@ -1,0 +1,197 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_true")]
+    pub follow_accent_color: bool,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default = "default_update_repo")]
+    pub update_repo: String,
+
+    // Flyout appearance & placement
+    #[serde(default = "default_position")]
+    pub flyout_position: String,
+    #[serde(default)]
+    pub offset_x: i32,
+    #[serde(default = "default_offset_y")]
+    pub offset_y: i32,
+    #[serde(default = "default_duration_ms")]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub compact_mode: bool,
+    #[serde(default = "default_true")]
+    pub enable_animations: bool,
+    #[serde(default)]
+    pub follow_cursor_monitor: bool,
+
+    // Volume flyout settings
+    #[serde(default = "default_true")]
+    pub volume_enabled: bool,
+    #[serde(default = "default_true")]
+    pub intercept_volume_keys: bool,
+    #[serde(default)]
+    pub volume_show_device_name: bool,
+    #[serde(default = "default_scroll_step")]
+    pub volume_scroll_step: u8,
+
+    // Lock keys flyout settings
+    #[serde(default = "default_true")]
+    pub lock_keys_enabled: bool,
+    #[serde(default = "default_true")]
+    pub lock_caps: bool,
+    #[serde(default = "default_true")]
+    pub lock_num: bool,
+    #[serde(default = "default_true")]
+    pub lock_scroll: bool,
+    #[serde(default)]
+    pub lock_insert: bool,
+    #[serde(default)]
+    pub lock_only_when_on: bool,
+}
+
+fn default_language() -> String {
+    "zh".to_string()
+}
+
+fn default_theme() -> String {
+    "system".to_string()
+}
+
+fn default_update_repo() -> String {
+    "Moebyte/MoeFlyout".to_string()
+}
+
+fn default_position() -> String {
+    "bottom-center".to_string()
+}
+
+fn default_offset_y() -> i32 {
+    16
+}
+
+fn default_duration_ms() -> u64 {
+    2200
+}
+
+fn default_scroll_step() -> u8 {
+    2
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            language: default_language(),
+            theme: default_theme(),
+            follow_accent_color: true,
+            auto_start: false,
+            update_repo: default_update_repo(),
+            flyout_position: default_position(),
+            offset_x: 0,
+            offset_y: default_offset_y(),
+            duration_ms: default_duration_ms(),
+            compact_mode: false,
+            enable_animations: true,
+            follow_cursor_monitor: false,
+            volume_enabled: true,
+            intercept_volume_keys: true,
+            volume_show_device_name: false,
+            volume_scroll_step: default_scroll_step(),
+            lock_keys_enabled: true,
+            lock_caps: true,
+            lock_num: true,
+            lock_scroll: true,
+            lock_insert: false,
+            lock_only_when_on: false,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn is_portable() -> bool {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if dir.join("portable.txt").exists()
+                    || dir.join(".portable").exists()
+                    || dir.join("config.toml").exists()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn config_path() -> PathBuf {
+        if Self::is_portable() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    return dir.join("config.toml");
+                }
+            }
+        }
+        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        base.join("MoeFlyout").join("config.toml")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(mut cfg) = toml::from_str::<AppConfig>(&content) {
+                cfg.sanitize();
+                return cfg;
+            }
+        }
+        let cfg = Self::default();
+        let _ = cfg.save();
+        cfg
+    }
+
+    pub fn sanitize(&mut self) {
+        self.duration_ms = self.duration_ms.clamp(800, 8000);
+        self.offset_x = self.offset_x.clamp(-500, 500);
+        self.offset_y = self.offset_y.clamp(-500, 500);
+        self.volume_scroll_step = self.volume_scroll_step.clamp(1, 20);
+        if self.update_repo.trim().is_empty() {
+            self.update_repo = default_update_repo();
+        }
+        if !matches!(
+            self.flyout_position.as_str(),
+            "top-left"
+                | "top-center"
+                | "top-right"
+                | "bottom-left"
+                | "bottom-center"
+                | "bottom-right"
+        ) {
+            self.flyout_position = default_position();
+        }
+        if !matches!(self.theme.as_str(), "system" | "dark" | "light") {
+            self.theme = default_theme();
+        }
+        if !matches!(self.language.as_str(), "zh" | "en") {
+            self.language = default_language();
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
+        }
+        let serialized =
+            toml::to_string_pretty(self).map_err(|e| format!("Failed to serialize config: {e}"))?;
+        fs::write(&path, serialized).map_err(|e| format!("Failed to write config: {e}"))
+    }
+}
