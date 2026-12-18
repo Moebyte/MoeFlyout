@@ -28,7 +28,11 @@ pub enum IpcCommand {
     GetRuntimeInfo,
     PreviewVolume,
     PreviewLock { key: String, is_on: bool },
+    PreviewMic,
+    PreviewBrightness,
+    PreviewMedia,
     ConsumeUiNav,
+    ShutdownDaemon,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -170,5 +174,32 @@ impl IpcClient {
         } else {
             Err(resp.error.unwrap_or_else(|| "Unknown IPC error".to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_server_enforces_token_and_roundtrips_json() {
+        let tok = "test_token_1234567890".to_string();
+        let port = spawn_ipc_server(tok.clone(), |cmd| match cmd {
+            IpcCommand::GetRuntimeInfo => Ok(serde_json::json!({ "version": "0.3.0" })),
+            _ => Err("unsupported".to_string()),
+        })
+        .expect("spawn ipc");
+
+        let ok_client = IpcClient::new(port, tok);
+        let res = ok_client
+            .call(IpcCommand::GetRuntimeInfo)
+            .expect("valid token succeeds");
+        assert_eq!(res["version"], "0.3.0");
+
+        let bad_client = IpcClient::new(port, "wrong_token".to_string());
+        let err = bad_client
+            .call(IpcCommand::GetRuntimeInfo)
+            .expect_err("wrong token must fail");
+        assert!(err.contains("Unauthorized"));
     }
 }

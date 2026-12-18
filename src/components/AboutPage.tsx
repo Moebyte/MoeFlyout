@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   CheckCircle2,
   CloudDownload,
+  Download,
   ExternalLink,
   Github,
   Heart,
@@ -20,11 +21,26 @@ interface RuntimeInfo {
   isPortable: boolean;
 }
 
+interface ReleaseAsset {
+  name: string;
+  browser_download_url: string;
+}
+
+interface UpdateInstallResult {
+  launched: boolean;
+  verifiedSha256: string;
+  savedPath: string;
+  message: string;
+}
+
 interface UpdateResult {
-  status: "idle" | "checking" | "up_to_date" | "available" | "error";
+  status: "idle" | "checking" | "up_to_date" | "available" | "installing" | "installed" | "error";
   latestVersion?: string;
   releaseUrl?: string;
   notes?: string;
+  assetName?: string;
+  assetUrl?: string;
+  sha256Url?: string;
   message?: string;
 }
 
@@ -78,14 +94,18 @@ export const AboutPage: React.FC<Props> = ({
   }, []);
 
   useEffect(() => {
-    if (autoCheckToken > 0 && runtime && lastCheckedTokenRef.current !== autoCheckToken) {
+    if (
+      autoCheckToken > 0 &&
+      runtime &&
+      lastCheckedTokenRef.current !== autoCheckToken
+    ) {
       lastCheckedTokenRef.current = autoCheckToken;
       void handleCheckUpdate();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoCheckToken, runtime]);
 
-  const currentVersion = runtime?.version || "0.2.2";
+  const currentVersion = runtime?.version || "0.3.0";
   const repoSlug = (config.updateRepo || "Moebyte/MoeFlyout").trim();
 
   const openUrl = (url: string) => {
@@ -154,6 +174,7 @@ export const AboutPage: React.FC<Props> = ({
         tag_name?: string;
         html_url?: string;
         body?: string;
+        assets?: ReleaseAsset[];
       };
       const latest = (data.tag_name || "").trim();
       if (!latest) {
@@ -166,12 +187,26 @@ export const AboutPage: React.FC<Props> = ({
       }
 
       if (compareSemver(latest, currentVersion) > 0) {
+        const assets = data.assets || [];
+        const isPortable = runtime?.isPortable ?? false;
+        const matched = assets.find((a) =>
+          isPortable
+            ? a.name.toLowerCase().endsWith(".zip")
+            : a.name.toLowerCase().endsWith("-setup.exe"),
+        );
+        const sums = assets.find(
+          (a) => a.name.toLowerCase() === "sha256sums.txt",
+        );
+
         setUpdateState({
           status: "available",
           latestVersion: latest,
           releaseUrl:
             data.html_url || `https://github.com/${targetRepo}/releases/latest`,
           notes: (data.body || "").slice(0, 320),
+          assetName: matched?.name,
+          assetUrl: matched?.browser_download_url,
+          sha256Url: sums?.browser_download_url,
         });
       } else {
         setUpdateState({
@@ -188,6 +223,39 @@ export const AboutPage: React.FC<Props> = ({
           lang === "zh"
             ? "连接 GitHub 超时或网络不可达，请检查网络/代理设置"
             : "Unable to reach GitHub. Please check your network or proxy.",
+      });
+    }
+  };
+
+  const handleOneClickUpdate = async () => {
+    if (!updateState.assetUrl || !updateState.assetName) return;
+    const prev = { ...updateState };
+    setUpdateState({ ...prev, status: "installing" });
+    try {
+      const res = await invoke<UpdateInstallResult>(
+        "download_and_install_update",
+        {
+          assetUrl: updateState.assetUrl,
+          sha256sumsUrl: updateState.sha256Url ?? null,
+          assetName: updateState.assetName,
+          isPortable: runtime?.isPortable ?? false,
+        },
+      );
+      setUpdateState({
+        ...prev,
+        status: "installed",
+        message:
+          lang === "zh"
+            ? `SHA-256 校验通过 (${res.verifiedSha256.slice(0, 12)}…)，${
+                res.launched ? "已启动安装程序" : "已在资源管理器中定位便携包"
+              }`
+            : res.message,
+      });
+    } catch (err) {
+      setUpdateState({
+        ...prev,
+        status: "error",
+        message: String(err),
       });
     }
   };
@@ -244,7 +312,7 @@ export const AboutPage: React.FC<Props> = ({
           </div>
           <span className="inline-flex items-center gap-1.5 rounded-lg bg-white/90 px-2.5 py-1 text-[11px] font-medium text-[#2563EB] shadow-2xs ring-1 ring-blue-500/15 dark:bg-slate-900/90 dark:text-blue-300">
             <ShieldCheck className="h-3.5 w-3.5" />
-            Rust + Win32 + Tauri v2
+            Rust + Direct2D + Tauri v2
           </span>
         </div>
       </div>
@@ -264,7 +332,10 @@ export const AboutPage: React.FC<Props> = ({
           <button
             type="button"
             onClick={handleCheckUpdate}
-            disabled={updateState.status === "checking"}
+            disabled={
+              updateState.status === "checking" ||
+              updateState.status === "installing"
+            }
             className="inline-flex items-center gap-1.5 rounded-xl bg-[#2563EB] px-4 py-2 text-xs font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
           >
             <RefreshCw
@@ -278,30 +349,51 @@ export const AboutPage: React.FC<Props> = ({
           </button>
         </div>
 
-        {updateState.status === "up_to_date" && (
+        {(updateState.status === "up_to_date" ||
+          updateState.status === "installed") && (
           <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             <span>{updateState.message}</span>
           </div>
         )}
 
-        {updateState.status === "available" && (
+        {(updateState.status === "available" ||
+          updateState.status === "installing") && (
           <div className="space-y-2.5 rounded-xl border border-blue-500/30 bg-blue-50/70 p-3.5 dark:bg-blue-500/10">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-[#2563EB] dark:text-blue-300">
                 <Sparkles className="h-4 w-4" />
                 <span>{t.about.foundNew(updateState.latestVersion || "")}</span>
               </div>
-              {updateState.releaseUrl && (
-                <button
-                  type="button"
-                  onClick={() => openUrl(updateState.releaseUrl!)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[#2563EB] px-3 py-1 text-xs font-medium text-white hover:bg-blue-700 cursor-pointer"
-                >
-                  <span>{t.about.goDownload}</span>
-                  <ExternalLink className="h-3 w-3" />
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {updateState.assetUrl && (
+                  <button
+                    type="button"
+                    disabled={updateState.status === "installing"}
+                    onClick={() => void handleOneClickUpdate()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>
+                      {updateState.status === "installing"
+                        ? t.about.downloading
+                        : runtime?.isPortable
+                          ? t.about.oneClickPortable
+                          : t.about.oneClickInstall}
+                    </span>
+                  </button>
+                )}
+                {updateState.releaseUrl && (
+                  <button
+                    type="button"
+                    onClick={() => openUrl(updateState.releaseUrl!)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-blue-500/30 bg-white px-2.5 py-1.5 text-xs font-medium text-[#2563EB] hover:bg-blue-50 cursor-pointer dark:bg-slate-900 dark:text-blue-300"
+                  >
+                    <span>{t.about.goDownload}</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
             </div>
             {updateState.notes && (
               <p className="whitespace-pre-wrap text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">

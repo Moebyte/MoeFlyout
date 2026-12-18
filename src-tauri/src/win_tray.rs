@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 pub mod imp {
+    use crate::audio::AudioDeviceInfo;
     use crate::config::AppConfig;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -11,8 +12,8 @@ pub mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu,
         GetCursorPos, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, LR_DEFAULTCOLOR,
-        MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+        MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
     };
 
     pub const WM_TRAY_CALLBACK: u32 = WM_APP + 10;
@@ -21,10 +22,12 @@ pub mod imp {
     pub const CMD_OPEN_SETTINGS: u32 = 1001;
     pub const CMD_PREVIEW_VOLUME: u32 = 1002;
     pub const CMD_PREVIEW_LOCK: u32 = 1003;
-    pub const CMD_TOGGLE_AUTOSTART: u32 = 1004;
-    pub const CMD_CHECK_UPDATE: u32 = 1005;
-    pub const CMD_OPEN_ABOUT: u32 = 1006;
-    pub const CMD_QUIT: u32 = 1007;
+    pub const CMD_TOGGLE_MIC: u32 = 1004;
+    pub const CMD_TOGGLE_AUTOSTART: u32 = 1005;
+    pub const CMD_CHECK_UPDATE: u32 = 1006;
+    pub const CMD_OPEN_ABOUT: u32 = 1007;
+    pub const CMD_QUIT: u32 = 1008;
+    pub const CMD_DEVICE_BASE: u32 = 2000;
 
     pub struct NativeTray {
         hwnd: HWND,
@@ -82,7 +85,11 @@ pub mod imp {
             }
         }
 
-        pub fn show_context_menu(&self, cfg: &AppConfig) -> Option<u32> {
+        pub fn show_context_menu(
+            &self,
+            cfg: &AppConfig,
+            devices: &[AudioDeviceInfo],
+        ) -> Option<u32> {
             let zh = cfg.language == "zh";
             unsafe {
                 let hmenu = CreatePopupMenu().ok()?;
@@ -93,6 +100,44 @@ pub mod imp {
                     CMD_OPEN_SETTINGS as usize,
                     if zh { "打开设置" } else { "Settings" },
                 );
+
+                // Audio output switcher submenu
+                if !devices.is_empty() {
+                    if let Ok(dev_menu) = CreatePopupMenu() {
+                        for (idx, d) in devices.iter().take(16).enumerate() {
+                            let flag = if d.is_default {
+                                MF_STRING | MF_CHECKED
+                            } else {
+                                MF_STRING | MF_UNCHECKED
+                            };
+                            append_str(dev_menu, flag, (CMD_DEVICE_BASE as usize) + idx, &d.name);
+                        }
+                        append_str(
+                            hmenu,
+                            MF_POPUP,
+                            dev_menu.0 as usize,
+                            if zh {
+                                "切换输出设备"
+                            } else {
+                                "Switch Output Device"
+                            },
+                        );
+                    }
+                }
+
+                append_str(
+                    hmenu,
+                    MF_STRING,
+                    CMD_TOGGLE_MIC as usize,
+                    if zh {
+                        "切换麦克风静音"
+                    } else {
+                        "Toggle Mic Mute"
+                    },
+                );
+
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
                 append_str(
                     hmenu,
                     MF_STRING,
@@ -115,7 +160,7 @@ pub mod imp {
                 );
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
-                let autostart_flag = if cfg.auto_start {
+                let autostart_flag = if cfg.auto_start || cfg.elevated_auto_start {
                     MF_STRING | MF_CHECKED
                 } else {
                     MF_STRING | MF_UNCHECKED

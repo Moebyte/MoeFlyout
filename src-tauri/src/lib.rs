@@ -1,11 +1,14 @@
 mod audio;
+mod brightness;
 mod config;
 mod daemon;
 mod flyout_native;
 mod ipc;
 mod keyboard;
+mod media;
 mod theme;
 mod ui_app;
+mod updater;
 mod win_tray;
 mod window;
 

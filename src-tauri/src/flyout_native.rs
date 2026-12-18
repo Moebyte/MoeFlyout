@@ -1,25 +1,30 @@
-//! Pure Win32 + Direct2D + DirectWrite + Always-Active Win11 Acrylic Flyout renderer.
-//! Supports mouse edge/corner drag-resizing, custom dimensions, and lossless vector scaling.
+//! Pure Win32 + Direct2D + DirectWrite + WIC + Always-Active Win11 Acrylic Flyout renderer.
+//! Supports 5 native HUD modes (Volume, LockKey, Microphone, Brightness, Media),
+//! smooth fade/slide animations, mouse edge-drag resize, and one-click audio device switching.
 
 #[cfg(windows)]
 pub mod imp {
-    use crate::audio::{AudioController, VolumeState};
+    use crate::audio::{AudioController, MicState, VolumeState};
+    use crate::brightness::{BrightnessController, BrightnessState};
     use crate::config::AppConfig;
     use crate::keyboard::{LockKeyEvent, LockKeyKind};
+    use crate::media::{self, MediaState};
     use crate::theme::SystemTheme;
     use std::ffi::c_void;
-    use windows::core::{s, w};
+    use std::time::Instant;
+    use windows::core::{s, w, PCWSTR};
     use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::{
-        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-        D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-        D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+        D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+        D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
     };
     use windows::Win32::Graphics::Direct2D::{
-        D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1StrokeStyle,
-        D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-        D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+        D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1StrokeStyle,
+        D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+        D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+        D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
         D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
         D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
         D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -27,8 +32,8 @@ pub mod imp {
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-        DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
         DWRITE_WORD_WRAPPING_NO_WRAP,
     };
@@ -42,6 +47,11 @@ pub mod imp {
         BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
         MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
     };
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, GetProcAddress};
     use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -49,19 +59,24 @@ pub mod imp {
         ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
-        GetWindowRect, KillTimer, LoadCursorW, RegisterClassW, SetCursor, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
-        IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+        GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW,
+        RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TrackPopupMenuEx, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW,
+        IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
         WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     const TIMER_AUTOHIDE: usize = 1;
+    const TIMER_ANIM: usize = 2;
     const WCA_ACCENT_POLICY: u32 = 19;
     const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
     const EDGE_GRIP_DIP: f32 = 6.0;
+    const ANIM_IN_MS: f32 = 115.0;
+    const ANIM_OUT_MS: f32 = 110.0;
 
     #[repr(C)]
     struct AccentPolicy {
@@ -82,6 +97,9 @@ pub mod imp {
     pub enum FlyoutContent {
         Volume(VolumeState),
         LockKey(LockKeyEvent),
+        Microphone(MicState),
+        Brightness(BrightnessState),
+        Media(MediaState),
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +115,13 @@ pub mod imp {
         BottomRight,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AnimPhase {
+        Idle,
+        Entering,
+        Exiting,
+    }
+
     pub type OnResizeCallback = Box<dyn Fn(bool, u16, u16) + Send + Sync>;
 
     struct FlyoutState {
@@ -106,6 +131,7 @@ pub mod imp {
         render_target: Option<ID2D1HwndRenderTarget>,
         stroke_round: ID2D1StrokeStyle,
         audio: AudioController,
+        brightness: BrightnessController,
         on_resize: OnResizeCallback,
 
         content: Option<FlyoutContent>,
@@ -115,20 +141,37 @@ pub mod imp {
         logical_h: f32,
         dpi: u32,
 
+        // Animation state
+        anim_phase: AnimPhase,
+        anim_start: Instant,
+        anim_x: i32,
+        anim_start_y: i32,
+        anim_target_y: i32,
+        content_alpha: f32,
+
+        // Cached album art bitmap for Media flyout
+        media_bitmap: Option<ID2D1Bitmap>,
+        media_thumb_len: usize,
+
         hovered: bool,
         hover_mute: bool,
+        hover_media_btn: i8, // -1 none, 0 prev, 1 play/pause, 2 next
         dragging_slider: bool,
         tracking_leave: bool,
 
-        // Direct mouse edge-drag resize state
+        // Edge-drag resize state
         hover_edge: ResizeEdge,
         resizing_edge: ResizeEdge,
         resize_start_cursor: POINT,
         resize_start_rect: RECT,
 
-        // Cached interactive hit-test regions in logical DIPs
+        // Interactive hit-test regions (logical DIPs)
         mute_rect: D2D_RECT_F,
+        device_rect: D2D_RECT_F,
         slider_rect: D2D_RECT_F,
+        media_prev_rect: D2D_RECT_F,
+        media_play_rect: D2D_RECT_F,
+        media_next_rect: D2D_RECT_F,
     }
 
     pub struct NativeFlyout {
@@ -138,6 +181,7 @@ pub mod imp {
     impl NativeFlyout {
         pub fn new(
             audio: AudioController,
+            brightness: BrightnessController,
             config: AppConfig,
             theme: SystemTheme,
             on_resize: OnResizeCallback,
@@ -206,6 +250,7 @@ pub mod imp {
                     render_target: None,
                     stroke_round,
                     audio,
+                    brightness,
                     on_resize,
                     content: None,
                     config,
@@ -213,8 +258,17 @@ pub mod imp {
                     logical_w: 256.0,
                     logical_h: 58.0,
                     dpi,
+                    anim_phase: AnimPhase::Idle,
+                    anim_start: Instant::now(),
+                    anim_x: 0,
+                    anim_start_y: 0,
+                    anim_target_y: 0,
+                    content_alpha: 1.0,
+                    media_bitmap: None,
+                    media_thumb_len: 0,
                     hovered: false,
                     hover_mute: false,
+                    hover_media_btn: -1,
                     dragging_slider: false,
                     tracking_leave: false,
                     hover_edge: ResizeEdge::None,
@@ -222,7 +276,11 @@ pub mod imp {
                     resize_start_cursor: POINT::default(),
                     resize_start_rect: RECT::default(),
                     mute_rect: D2D_RECT_F::default(),
+                    device_rect: D2D_RECT_F::default(),
                     slider_rect: D2D_RECT_F::default(),
+                    media_prev_rect: D2D_RECT_F::default(),
+                    media_play_rect: D2D_RECT_F::default(),
+                    media_next_rect: D2D_RECT_F::default(),
                 });
 
                 SetWindowLongPtrW(
@@ -235,8 +293,25 @@ pub mod imp {
             }
         }
 
-        pub fn show(&mut self, content: FlyoutContent, config: AppConfig, theme: SystemTheme) {
-            // Avoid interrupting an active user drag-resize
+        pub fn refresh_theme(&mut self, config: AppConfig, theme: SystemTheme) {
+            let is_dark = resolve_is_dark(&config, &theme);
+            self.state.config = config;
+            self.state.theme = theme;
+            unsafe {
+                update_acrylic_theme(self.state.hwnd, is_dark);
+                if IsWindowVisible(self.state.hwnd).as_bool() {
+                    self.state.paint();
+                }
+            }
+        }
+
+        pub fn show(
+            &mut self,
+            content: FlyoutContent,
+            config: AppConfig,
+            theme: SystemTheme,
+            force_compact: bool,
+        ) {
             if self.state.resizing_edge != ResizeEdge::None {
                 self.state.content = Some(content);
                 unsafe {
@@ -245,11 +320,25 @@ pub mod imp {
                 return;
             }
 
-            let (lw, lh) = flyout_dimensions(&config, &content);
-            let is_dark = resolve_is_dark(&config, &theme);
+            let mut eff_cfg = config;
+            if force_compact {
+                eff_cfg.compact_mode = true;
+            }
+
+            let (lw, lh) = flyout_dimensions(&eff_cfg, &content);
+            let is_dark = resolve_is_dark(&eff_cfg, &theme);
+
+            // Reset album art cache if media content changed
+            if let FlyoutContent::Media(ref m) = content {
+                let new_len = m.thumbnail_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
+                if new_len != self.state.media_thumb_len || self.state.media_bitmap.is_none() {
+                    self.state.media_bitmap = None;
+                    self.state.media_thumb_len = new_len;
+                }
+            }
 
             self.state.content = Some(content);
-            self.state.config = config.clone();
+            self.state.config = eff_cfg.clone();
             self.state.theme = theme;
             self.state.logical_w = lw;
             self.state.logical_h = lh;
@@ -265,20 +354,20 @@ pub mod imp {
 
                 let phys_w = (lw * scale).round() as i32;
                 let phys_h = (lh * scale).round() as i32;
-                let ox = (config.offset_x as f32 * scale).round() as i32;
-                let oy = (config.offset_y as f32 * scale).round() as i32;
+                let ox = (eff_cfg.offset_x as f32 * scale).round() as i32;
+                let oy = (eff_cfg.offset_y as f32 * scale).round() as i32;
                 let edge_margin = (16.0 * scale).round() as i32;
 
-                let work = target_work_area(config.follow_cursor_monitor);
+                let work = target_work_area(eff_cfg.follow_cursor_monitor);
                 let work_w = work.right - work.left;
-                let is_top = config.flyout_position.starts_with("top-");
+                let is_top = eff_cfg.flyout_position.starts_with("top-");
 
-                let x = match config.flyout_position.as_str() {
+                let x = match eff_cfg.flyout_position.as_str() {
                     "top-left" | "bottom-left" => work.left + edge_margin + ox,
                     "top-right" | "bottom-right" => work.right - phys_w - edge_margin - ox,
                     _ => work.left + (work_w - phys_w) / 2 + ox,
                 };
-                let y = if is_top {
+                let target_y = if is_top {
                     work.top + edge_margin + oy
                 } else {
                     work.bottom - phys_h - oy
@@ -286,22 +375,59 @@ pub mod imp {
 
                 update_acrylic_theme(hwnd, is_dark);
 
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    x,
-                    y,
-                    phys_w,
-                    phys_h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let was_visible = IsWindowVisible(hwnd).as_bool()
+                    && self.state.anim_phase != AnimPhase::Exiting;
+                let _ = KillTimer(hwnd, TIMER_ANIM);
 
-                self.state.ensure_render_target(phys_w as u32, phys_h as u32);
-                self.state.paint();
+                if !was_visible && eff_cfg.enable_animations {
+                    let slide_px = (10.0 * scale).round() as i32;
+                    let start_y = if is_top {
+                        target_y - slide_px
+                    } else {
+                        target_y + slide_px
+                    };
+                    self.state.anim_phase = AnimPhase::Entering;
+                    self.state.anim_start = Instant::now();
+                    self.state.anim_x = x;
+                    self.state.anim_start_y = start_y;
+                    self.state.anim_target_y = target_y;
+                    self.state.content_alpha = 0.15;
+
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        x,
+                        start_y,
+                        phys_w,
+                        phys_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    self.state.ensure_render_target(phys_w as u32, phys_h as u32);
+                    self.state.paint();
+                    let _ = SetTimer(hwnd, TIMER_ANIM, 12, None);
+                } else {
+                    self.state.anim_phase = AnimPhase::Idle;
+                    self.state.content_alpha = 1.0;
+                    self.state.anim_x = x;
+                    self.state.anim_target_y = target_y;
+
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        x,
+                        target_y,
+                        phys_w,
+                        phys_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    self.state.ensure_render_target(phys_w as u32, phys_h as u32);
+                    self.state.paint();
+                }
 
                 if !self.state.hovered && !self.state.dragging_slider {
-                    let _ = SetTimer(hwnd, TIMER_AUTOHIDE, config.duration_ms as u32, None);
+                    let _ = SetTimer(hwnd, TIMER_AUTOHIDE, eff_cfg.duration_ms as u32, None);
                 }
             }
         }
@@ -329,6 +455,7 @@ pub mod imp {
                         .is_err()
                     {
                         self.render_target = None;
+                        self.media_bitmap = None;
                     }
                 }
                 if let Some(ref rt) = self.render_target {
@@ -360,10 +487,18 @@ pub mod imp {
             {
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.render_target = Some(rt);
+                self.media_bitmap = None;
             }
         }
 
         fn hit_test_edge(&self, dip_x: f32, dip_y: f32) -> ResizeEdge {
+            // Only Volume and LockKey flyouts support custom persisted edge-resizing
+            if !matches!(
+                self.content,
+                Some(FlyoutContent::Volume(_)) | Some(FlyoutContent::LockKey(_))
+            ) {
+                return ResizeEdge::None;
+            }
             let left = dip_x <= EDGE_GRIP_DIP;
             let right = dip_x >= self.logical_w - EDGE_GRIP_DIP;
             let top = dip_y <= EDGE_GRIP_DIP;
@@ -462,6 +597,53 @@ pub mod imp {
             self.paint();
         }
 
+        unsafe fn show_output_device_menu(&mut self) {
+            let devices = self.audio.list_output_devices();
+            if devices.is_empty() {
+                return;
+            }
+            let Ok(hmenu) = CreatePopupMenu() else {
+                return;
+            };
+
+            for (idx, dev) in devices.iter().take(16).enumerate() {
+                let flag = if dev.is_default {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                let wide: Vec<u16> = dev.name.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = AppendMenuW(hmenu, flag, idx + 1, PCWSTR(wide.as_ptr()));
+            }
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE);
+            let _ = SetForegroundWindow(self.hwnd);
+
+            let chosen = TrackPopupMenuEx(
+                hmenu,
+                (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                pt.x,
+                pt.y,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(hmenu);
+
+            if chosen.0 > 0 {
+                let idx = (chosen.0 - 1) as usize;
+                if let Some(dev) = devices.get(idx) {
+                    if !dev.is_default {
+                        let _ = self.audio.set_default_output_device(dev.id.clone());
+                    }
+                }
+            }
+
+            let dur = self.config.duration_ms as u32;
+            let _ = SetTimer(self.hwnd, TIMER_AUTOHIDE, dur, None);
+        }
+
         unsafe fn paint(&mut self) {
             let Some(content) = self.content.clone() else {
                 return;
@@ -470,6 +652,7 @@ pub mod imp {
                 return;
             };
 
+            let alpha = self.content_alpha.clamp(0.0, 1.0);
             let is_dark = resolve_is_dark(&self.config, &self.theme);
             let accent_hex = if self.config.follow_accent_color {
                 self.theme.accent_color.as_str()
@@ -478,20 +661,29 @@ pub mod imp {
             } else {
                 "#0067c0"
             };
-            let accent = parse_hex_color(accent_hex, 1.0);
+            let accent = parse_hex_color(accent_hex, alpha);
             let text_primary = if is_dark {
-                color(1.0, 1.0, 1.0, 0.95)
+                color(1.0, 1.0, 1.0, 0.95 * alpha)
             } else {
-                color(0.08, 0.08, 0.10, 0.92)
+                color(0.08, 0.08, 0.10, 0.92 * alpha)
             };
             let text_muted = if is_dark {
-                color(1.0, 1.0, 1.0, 0.56)
+                color(1.0, 1.0, 1.0, 0.56 * alpha)
             } else {
-                color(0.08, 0.08, 0.10, 0.56)
+                color(0.08, 0.08, 0.10, 0.56 * alpha)
             };
 
             let w = self.logical_w;
             let h = self.logical_h;
+
+            // Decode WIC album art bitmap lazily before BeginDraw if needed
+            if let FlyoutContent::Media(ref m) = content {
+                if self.media_bitmap.is_none() {
+                    if let Some(ref bytes) = m.thumbnail_bytes {
+                        self.media_bitmap = decode_wic_bitmap_to_d2d(&rt, bytes);
+                    }
+                }
+            }
 
             rt.BeginDraw();
             rt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
@@ -501,7 +693,7 @@ pub mod imp {
                 [
                     D2D1_GRADIENT_STOP {
                         position: 0.0,
-                        color: color(1.0, 1.0, 1.0, 0.07),
+                        color: color(1.0, 1.0, 1.0, 0.07 * alpha),
                     },
                     D2D1_GRADIENT_STOP {
                         position: 1.0,
@@ -512,11 +704,11 @@ pub mod imp {
                 [
                     D2D1_GRADIENT_STOP {
                         position: 0.0,
-                        color: color(1.0, 1.0, 1.0, 0.24),
+                        color: color(1.0, 1.0, 1.0, 0.24 * alpha),
                     },
                     D2D1_GRADIENT_STOP {
                         position: 1.0,
-                        color: color(1.0, 1.0, 1.0, 0.03),
+                        color: color(1.0, 1.0, 1.0, 0.03 * alpha),
                     },
                 ]
             };
@@ -532,20 +724,39 @@ pub mod imp {
                 }
             }
 
+            // Reset hit rects
+            self.mute_rect = D2D_RECT_F::default();
+            self.device_rect = D2D_RECT_F::default();
+            self.slider_rect = D2D_RECT_F::default();
+            self.media_prev_rect = D2D_RECT_F::default();
+            self.media_play_rect = D2D_RECT_F::default();
+            self.media_next_rect = D2D_RECT_F::default();
+
             match content {
                 FlyoutContent::Volume(vol) => {
-                    self.draw_volume(&rt, &vol, is_dark, accent, text_primary, text_muted);
+                    self.draw_volume(&rt, &vol, is_dark, accent, text_primary, text_muted, alpha);
                 }
                 FlyoutContent::LockKey(lock) => {
-                    self.draw_lock_key(&rt, &lock, is_dark, accent, text_primary);
+                    self.draw_lock_key(&rt, &lock, is_dark, accent, text_primary, alpha);
+                }
+                FlyoutContent::Microphone(mic) => {
+                    self.draw_microphone(&rt, &mic, is_dark, accent, text_primary, alpha);
+                }
+                FlyoutContent::Brightness(br) => {
+                    self.draw_brightness(&rt, &br, is_dark, accent, text_primary, alpha);
+                }
+                FlyoutContent::Media(media_st) => {
+                    self.draw_media(&rt, &media_st, is_dark, accent, text_primary, text_muted, alpha);
                 }
             }
 
             if rt.EndDraw(None, None).is_err() {
                 self.render_target = None;
+                self.media_bitmap = None;
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         unsafe fn draw_volume(
             &mut self,
             rt: &ID2D1HwndRenderTarget,
@@ -554,26 +765,28 @@ pub mod imp {
             accent: D2D1_COLOR_F,
             text_primary: D2D1_COLOR_F,
             text_muted: D2D1_COLOR_F,
+            alpha: f32,
         ) {
             let compact = self.config.compact_mode;
             let show_dev = !compact && self.config.volume_show_device_name;
             let w = self.logical_w;
             let h = self.logical_h;
 
-            // Proportionally scale typography/icons with height so dragging larger/smaller looks balanced
             let base_h = if show_dev { 72.0 } else { 58.0 };
             let k = (h / base_h).clamp(0.75, 1.85);
             let pad_x = (15.0 * k).clamp(11.0, 26.0);
             let row_cy = if show_dev { h - 22.0 * k } else { h * 0.5 };
 
             if show_dev {
-                let dev_font = (self.config.font_size as f32 * 0.70 * k).clamp(9.0, 22.0);
+                let dev_font = (self.config.font_size as f32 * 0.72 * k).clamp(9.0, 22.0);
                 if let Ok(fmt) = create_text_format(
                     &self.dwrite_factory,
                     dev_font,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
                 ) {
                     let dev_rect = rect(pad_x + 4.0, 6.0 * k, w - pad_x - 4.0, 24.0 * k);
+                    self.device_rect = dev_rect;
                     if let Ok(brush) = rt.CreateSolidColorBrush(&text_muted, None) {
                         let wide: Vec<u16> = vol.device_name.encode_utf16().collect();
                         rt.DrawText(
@@ -596,9 +809,9 @@ pub mod imp {
 
             if self.hover_mute && self.hover_edge == ResizeEdge::None {
                 let hover_col = if is_dark {
-                    color(1.0, 1.0, 1.0, 0.10)
+                    color(1.0, 1.0, 1.0, 0.10 * alpha)
                 } else {
-                    color(0.0, 0.0, 0.0, 0.06)
+                    color(0.0, 0.0, 0.0, 0.06 * alpha)
                 };
                 if let Ok(hb) = rt.CreateSolidColorBrush(&hover_col, None) {
                     rt.FillRoundedRectangle(
@@ -614,9 +827,9 @@ pub mod imp {
 
             let icon_col = if vol.muted {
                 if is_dark {
-                    color(1.0, 1.0, 1.0, 0.45)
+                    color(1.0, 1.0, 1.0, 0.45 * alpha)
                 } else {
-                    color(0.0, 0.0, 0.0, 0.42)
+                    color(0.0, 0.0, 0.0, 0.42 * alpha)
                 }
             } else {
                 text_primary
@@ -631,11 +844,131 @@ pub mod imp {
                 icon_col,
             );
 
-            // 2. Slider track + active fill + hover-revealed WinUI 3 thumb
+            // 2. Slider
             let num_w = (30.0 * k).clamp(24.0, 52.0);
             let gap = (10.0 * k).clamp(8.0, 18.0);
             let track_l = btn_l + btn_sz + gap;
             let track_r = w - pad_x - num_w - gap;
+            let frac = if vol.muted {
+                0.0
+            } else {
+                (vol.volume.min(100) as f32) / 100.0
+            };
+            let fill_col = if vol.muted {
+                if is_dark {
+                    color(1.0, 1.0, 1.0, 0.40 * alpha)
+                } else {
+                    color(0.0, 0.0, 0.0, 0.36 * alpha)
+                }
+            } else {
+                accent
+            };
+
+            self.draw_slider_bar(rt, track_l, track_r, row_cy, k, frac, is_dark, fill_col, alpha);
+
+            // 3. Readout
+            let num_col = if vol.muted { text_muted } else { text_primary };
+            let num_font_size = (self.config.font_size as f32 * 0.97 * k).clamp(10.0, 34.0);
+            if let Ok(fmt) = create_text_format(
+                &self.dwrite_factory,
+                num_font_size,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                false,
+            ) {
+                if let Ok(nb) = rt.CreateSolidColorBrush(&num_col, None) {
+                    let num_str: Vec<u16> = vol.volume.to_string().encode_utf16().collect();
+                    let num_w_eff = (num_font_size * 2.05).max(num_w);
+                    let num_rect = rect(
+                        w - pad_x - num_w_eff,
+                        row_cy - num_font_size * 0.95,
+                        w - pad_x,
+                        row_cy + num_font_size * 0.95,
+                    );
+                    rt.DrawText(
+                        &num_str,
+                        &fmt,
+                        &num_rect,
+                        &nb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+
+        unsafe fn draw_brightness(
+            &mut self,
+            rt: &ID2D1HwndRenderTarget,
+            br: &BrightnessState,
+            is_dark: bool,
+            accent: D2D1_COLOR_F,
+            text_primary: D2D1_COLOR_F,
+            alpha: f32,
+        ) {
+            let w = self.logical_w;
+            let h = self.logical_h;
+            let k = (h / 58.0).clamp(0.75, 1.85);
+            let pad_x = (15.0 * k).clamp(11.0, 26.0);
+            let row_cy = h * 0.5;
+            let btn_sz = (32.0 * k).clamp(24.0, 52.0);
+
+            self.draw_sun_icon(
+                rt,
+                pad_x + btn_sz * 0.5,
+                row_cy,
+                (18.0 * k).clamp(14.0, 28.0),
+                text_primary,
+            );
+
+            let num_w = (30.0 * k).clamp(24.0, 52.0);
+            let gap = (10.0 * k).clamp(8.0, 18.0);
+            let track_l = pad_x + btn_sz + gap;
+            let track_r = w - pad_x - num_w - gap;
+            let frac = (br.level.min(100) as f32) / 100.0;
+
+            self.draw_slider_bar(rt, track_l, track_r, row_cy, k, frac, is_dark, accent, alpha);
+
+            let num_font_size = (self.config.font_size as f32 * 0.97 * k).clamp(10.0, 34.0);
+            if let Ok(fmt) = create_text_format(
+                &self.dwrite_factory,
+                num_font_size,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                false,
+            ) {
+                if let Ok(nb) = rt.CreateSolidColorBrush(&text_primary, None) {
+                    let num_str: Vec<u16> = br.level.to_string().encode_utf16().collect();
+                    let num_w_eff = (num_font_size * 2.05).max(num_w);
+                    let num_rect = rect(
+                        w - pad_x - num_w_eff,
+                        row_cy - num_font_size * 0.95,
+                        w - pad_x,
+                        row_cy + num_font_size * 0.95,
+                    );
+                    rt.DrawText(
+                        &num_str,
+                        &fmt,
+                        &num_rect,
+                        &nb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn draw_slider_bar(
+            &mut self,
+            rt: &ID2D1HwndRenderTarget,
+            track_l: f32,
+            track_r: f32,
+            row_cy: f32,
+            k: f32,
+            frac: f32,
+            is_dark: bool,
+            fill_col: D2D1_COLOR_F,
+            alpha: f32,
+        ) {
             let track_w = (track_r - track_l).max(36.0);
             let track_h = (4.0 * k).clamp(3.2, 7.5);
             let track_t = row_cy - track_h * 0.5;
@@ -648,18 +981,9 @@ pub mod imp {
             );
 
             let track_bg = if is_dark {
-                color(1.0, 1.0, 1.0, 0.24)
+                color(1.0, 1.0, 1.0, 0.24 * alpha)
             } else {
-                color(0.0, 0.0, 0.0, 0.30)
-            };
-            let fill_col = if vol.muted {
-                if is_dark {
-                    color(1.0, 1.0, 1.0, 0.40)
-                } else {
-                    color(0.0, 0.0, 0.0, 0.36)
-                }
-            } else {
-                accent
+                color(0.0, 0.0, 0.0, 0.30 * alpha)
             };
 
             if let Ok(tb) = rt.CreateSolidColorBrush(&track_bg, None) {
@@ -673,12 +997,7 @@ pub mod imp {
                 );
             }
 
-            let frac = if vol.muted {
-                0.0
-            } else {
-                (vol.volume.min(100) as f32) / 100.0
-            };
-            let fill_w = track_w * frac;
+            let fill_w = track_w * frac.clamp(0.0, 1.0);
             if fill_w > 0.5 {
                 if let Ok(fb) = rt.CreateSolidColorBrush(&fill_col, None) {
                     rt.FillRoundedRectangle(
@@ -706,7 +1025,7 @@ pub mod imp {
                     outer_r * 0.50
                 };
 
-                if let Ok(sb) = rt.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 0.20), None) {
+                if let Ok(sb) = rt.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 0.20 * alpha), None) {
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: pt(thumb_x, row_cy + 0.8),
@@ -717,9 +1036,9 @@ pub mod imp {
                     );
                 }
                 let ring_col = if is_dark {
-                    color(0.24, 0.24, 0.27, 1.0)
+                    color(0.24, 0.24, 0.27, alpha)
                 } else {
-                    color(1.0, 1.0, 1.0, 1.0)
+                    color(1.0, 1.0, 1.0, alpha)
                 };
                 if let Ok(rb) = rt.CreateSolidColorBrush(&ring_col, None) {
                     rt.FillEllipse(
@@ -742,34 +1061,371 @@ pub mod imp {
                     );
                 }
             }
+        }
 
-            // 3. Volume percentage number
-            let num_col = if vol.muted { text_muted } else { text_primary };
-            let num_font_size = (self.config.font_size as f32 * 0.97 * k).clamp(10.0, 34.0);
-            if let Ok(fmt) = create_text_format(
+        unsafe fn draw_lock_key(
+            &mut self,
+            rt: &ID2D1HwndRenderTarget,
+            lock: &LockKeyEvent,
+            is_dark: bool,
+            accent: D2D1_COLOR_F,
+            text_primary: D2D1_COLOR_F,
+            alpha: f32,
+        ) {
+            let w = self.logical_w;
+            let h = self.logical_h;
+            let k = (h / 60.0).clamp(0.72, 1.85);
+            let active = lock.is_on || lock.key == LockKeyKind::Insert;
+            let label = format_lock_label(&self.config.language, lock.key, lock.is_on);
+            let font_size = (self.config.font_size as f32 * k).clamp(10.0, 34.0);
+            let icon_sz = (font_size * 1.38).clamp(15.0, 40.0);
+
+            let Ok(fmt) = create_text_format(
                 &self.dwrite_factory,
-                num_font_size,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-            ) {
-                if let Ok(nb) = rt.CreateSolidColorBrush(&num_col, None) {
-                    let num_str: Vec<u16> = vol.volume.to_string().encode_utf16().collect();
-                    let num_w_eff = (num_font_size * 2.05).max(num_w);
-                    let num_rect = rect(
-                        w - pad_x - num_w_eff,
-                        row_cy - num_font_size * 0.95,
-                        w - pad_x,
-                        row_cy + num_font_size * 0.95,
+                font_size,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            ) else {
+                return;
+            };
+            let wide: Vec<u16> = label.encode_utf16().collect();
+            let text_w = measure_text_width(&self.dwrite_factory, &wide, &fmt, w - 28.0, 40.0 * k);
+
+            let gap = 13.0 * k;
+            let total_w = icon_sz + gap + text_w;
+            let start_x = ((w - total_w) * 0.5).max(12.0);
+            let row_cy = h * 0.43;
+
+            let icon_col = if active {
+                text_primary
+            } else if is_dark {
+                color(1.0, 1.0, 1.0, 0.82 * alpha)
+            } else {
+                color(0.08, 0.08, 0.10, 0.82 * alpha)
+            };
+
+            self.draw_lock_icon(
+                rt,
+                start_x + icon_sz * 0.5,
+                row_cy,
+                icon_sz,
+                active,
+                icon_col,
+            );
+
+            if let Ok(tb) = rt.CreateSolidColorBrush(&text_primary, None) {
+                let tr = rect(
+                    start_x + icon_sz + gap,
+                    row_cy - font_size * 0.95,
+                    w - 8.0,
+                    row_cy + font_size * 0.95,
+                );
+                rt.DrawText(
+                    &wide,
+                    &fmt,
+                    &tr,
+                    &tb,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            let bar_w = if active {
+                (74.0 * k).clamp(46.0, w * 0.58)
+            } else {
+                (48.0 * k).clamp(32.0, w * 0.42)
+            };
+            let bar_h = (3.6 * k).clamp(3.0, 6.5);
+            let bar_l = (w - bar_w) * 0.5;
+            let bar_t = h - (10.5 * k).clamp(8.0, 18.0);
+            let bar_col = if active {
+                accent
+            } else {
+                color(
+                    accent.r,
+                    accent.g,
+                    accent.b,
+                    (if is_dark { 0.34 } else { 0.28 }) * alpha,
+                )
+            };
+
+            if let Ok(bb) = rt.CreateSolidColorBrush(&bar_col, None) {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(bar_l, bar_t, bar_l + bar_w, bar_t + bar_h),
+                        radiusX: bar_h * 0.5,
+                        radiusY: bar_h * 0.5,
+                    },
+                    &bb,
+                );
+            }
+        }
+
+        unsafe fn draw_microphone(
+            &mut self,
+            rt: &ID2D1HwndRenderTarget,
+            mic: &MicState,
+            is_dark: bool,
+            accent: D2D1_COLOR_F,
+            text_primary: D2D1_COLOR_F,
+            alpha: f32,
+        ) {
+            let w = self.logical_w;
+            let h = self.logical_h;
+            let k = (h / 60.0).clamp(0.75, 1.85);
+            let label = if self.config.language == "en" {
+                if !mic.available {
+                    "No Microphone".to_string()
+                } else if mic.muted {
+                    "Mic Muted".to_string()
+                } else {
+                    "Mic Live".to_string()
+                }
+            } else if !mic.available {
+                "未检测到麦克风".to_string()
+            } else if mic.muted {
+                "麦克风 已静音".to_string()
+            } else {
+                "麦克风 已开启".to_string()
+            };
+
+            let font_size = (self.config.font_size as f32 * k).clamp(10.0, 32.0);
+            let icon_sz = (font_size * 1.32).clamp(15.0, 38.0);
+
+            let Ok(fmt) = create_text_format(
+                &self.dwrite_factory,
+                font_size,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            ) else {
+                return;
+            };
+            let wide: Vec<u16> = label.encode_utf16().collect();
+            let text_w = measure_text_width(&self.dwrite_factory, &wide, &fmt, w - 28.0, 40.0 * k);
+
+            let gap = 12.0 * k;
+            let total_w = icon_sz + gap + text_w;
+            let start_x = ((w - total_w) * 0.5).max(12.0);
+            let row_cy = h * 0.43;
+
+            let mute_red = if is_dark {
+                color(0.97, 0.44, 0.44, alpha)
+            } else {
+                color(0.86, 0.15, 0.15, alpha)
+            };
+            let icon_col = if mic.muted { mute_red } else { text_primary };
+
+            self.draw_mic_icon(rt, start_x + icon_sz * 0.5, row_cy, icon_sz, mic.muted, icon_col);
+
+            if let Ok(tb) = rt.CreateSolidColorBrush(&text_primary, None) {
+                let tr = rect(
+                    start_x + icon_sz + gap,
+                    row_cy - font_size * 0.95,
+                    w - 8.0,
+                    row_cy + font_size * 0.95,
+                );
+                rt.DrawText(
+                    &wide,
+                    &fmt,
+                    &tr,
+                    &tb,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            let bar_w = if mic.muted { 70.0 * k } else { 58.0 * k };
+            let bar_h = (3.6 * k).clamp(3.0, 6.5);
+            let bar_l = (w - bar_w) * 0.5;
+            let bar_t = h - (10.5 * k).clamp(8.0, 18.0);
+            let bar_col = if mic.muted { mute_red } else { accent };
+
+            if let Ok(bb) = rt.CreateSolidColorBrush(&bar_col, None) {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(bar_l, bar_t, bar_l + bar_w, bar_t + bar_h),
+                        radiusX: bar_h * 0.5,
+                        radiusY: bar_h * 0.5,
+                    },
+                    &bb,
+                );
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn draw_media(
+            &mut self,
+            rt: &ID2D1HwndRenderTarget,
+            m: &MediaState,
+            is_dark: bool,
+            accent: D2D1_COLOR_F,
+            text_primary: D2D1_COLOR_F,
+            text_muted: D2D1_COLOR_F,
+            alpha: f32,
+        ) {
+            let w = self.logical_w;
+            let h = self.logical_h;
+            let pad = 12.0;
+            let art_sz = (h - pad * 2.0).max(48.0);
+            let art_rect = rect(pad, pad, pad + art_sz, pad + art_sz);
+
+            // Album art or crisp fallback music tile
+            if let Some(ref bmp) = self.media_bitmap {
+                rt.DrawBitmap(
+                    bmp,
+                    Some(&art_rect),
+                    alpha,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            } else {
+                let tile_col = color(accent.r, accent.g, accent.b, 0.22 * alpha);
+                if let Ok(tb) = rt.CreateSolidColorBrush(&tile_col, None) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: art_rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        },
+                        &tb,
                     );
+                }
+                self.draw_music_note_icon(
+                    rt,
+                    art_rect.left + art_sz * 0.5,
+                    art_rect.top + art_sz * 0.5,
+                    22.0,
+                    accent,
+                );
+            }
+
+            let info_l = art_rect.right + 12.0;
+            let info_r = w - pad;
+
+            // Track Title
+            if let Ok(fmt_title) = create_text_format(
+                &self.dwrite_factory,
+                14.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            ) {
+                if let Ok(br) = rt.CreateSolidColorBrush(&text_primary, None) {
+                    let wide: Vec<u16> = m.title.encode_utf16().collect();
                     rt.DrawText(
-                        &num_str,
-                        &fmt,
-                        &num_rect,
-                        &nb,
+                        &wide,
+                        &fmt_title,
+                        &rect(info_l, pad, info_r, pad + 20.0),
+                        &br,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
                 }
             }
+
+            // Artist Subtitle
+            if !m.artist.is_empty() {
+                if let Ok(fmt_art) = create_text_format(
+                    &self.dwrite_factory,
+                    11.5,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                ) {
+                    if let Ok(br) = rt.CreateSolidColorBrush(&text_muted, None) {
+                        let wide: Vec<u16> = m.artist.encode_utf16().collect();
+                        rt.DrawText(
+                            &wide,
+                            &fmt_art,
+                            &rect(info_l, pad + 19.0, info_r, pad + 36.0),
+                            &br,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+            }
+
+            // 3 Interactive Transport Controls: Prev | Play/Pause | Next
+            let btn_sz = 28.0;
+            let btn_y = h - pad - btn_sz;
+            let gap = 8.0;
+
+            self.media_prev_rect = rect(info_l, btn_y, info_l + btn_sz, btn_y + btn_sz);
+            self.media_play_rect = rect(
+                info_l + btn_sz + gap,
+                btn_y,
+                info_l + btn_sz * 2.0 + gap,
+                btn_y + btn_sz,
+            );
+            self.media_next_rect = rect(
+                info_l + (btn_sz + gap) * 2.0,
+                btn_y,
+                info_l + btn_sz * 3.0 + gap * 2.0,
+                btn_y + btn_sz,
+            );
+
+            let hover_bg = if is_dark {
+                color(1.0, 1.0, 1.0, 0.12 * alpha)
+            } else {
+                color(0.0, 0.0, 0.0, 0.07 * alpha)
+            };
+            let play_bg = color(accent.r, accent.g, accent.b, (if is_dark { 0.28 } else { 0.16 }) * alpha);
+
+            // Prev button
+            if self.hover_media_btn == 0 {
+                if let Ok(hb) = rt.CreateSolidColorBrush(&hover_bg, None) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: self.media_prev_rect, radiusX: 6.0, radiusY: 6.0 },
+                        &hb,
+                    );
+                }
+            }
+            self.draw_skip_icon(
+                rt,
+                self.media_prev_rect.left + btn_sz * 0.5,
+                btn_y + btn_sz * 0.5,
+                13.0,
+                false,
+                text_primary,
+            );
+
+            // Play/Pause button
+            let play_fill = if self.hover_media_btn == 1 {
+                color(accent.r, accent.g, accent.b, (if is_dark { 0.38 } else { 0.24 }) * alpha)
+            } else {
+                play_bg
+            };
+            if let Ok(pb) = rt.CreateSolidColorBrush(&play_fill, None) {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: self.media_play_rect, radiusX: 7.0, radiusY: 7.0 },
+                    &pb,
+                );
+            }
+            self.draw_play_pause_icon(
+                rt,
+                self.media_play_rect.left + btn_sz * 0.5,
+                btn_y + btn_sz * 0.5,
+                13.0,
+                m.is_playing,
+                accent,
+            );
+
+            // Next button
+            if self.hover_media_btn == 2 {
+                if let Ok(hb) = rt.CreateSolidColorBrush(&hover_bg, None) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: self.media_next_rect, radiusX: 6.0, radiusY: 6.0 },
+                        &hb,
+                    );
+                }
+            }
+            self.draw_skip_icon(
+                rt,
+                self.media_next_rect.left + btn_sz * 0.5,
+                btn_y + btn_sz * 0.5,
+                13.0,
+                true,
+                text_primary,
+            );
         }
 
         unsafe fn draw_speaker_icon(
@@ -853,107 +1509,112 @@ pub mod imp {
             }
         }
 
-        unsafe fn draw_lock_key(
-            &mut self,
+        unsafe fn draw_sun_icon(
+            &self,
             rt: &ID2D1HwndRenderTarget,
-            lock: &LockKeyEvent,
-            is_dark: bool,
-            accent: D2D1_COLOR_F,
-            text_primary: D2D1_COLOR_F,
+            cx: f32,
+            cy: f32,
+            size: f32,
+            col: D2D1_COLOR_F,
         ) {
-            self.mute_rect = D2D_RECT_F::default();
-            self.slider_rect = D2D_RECT_F::default();
-
-            let w = self.logical_w;
-            let h = self.logical_h;
-            let k = (h / 60.0).clamp(0.72, 1.85);
-            let active = lock.is_on || lock.key == LockKeyKind::Insert;
-            let label = format_lock_label(&self.config.language, lock.key, lock.is_on);
-            let font_size = (self.config.font_size as f32 * k).clamp(10.0, 34.0);
-            let icon_sz = (font_size * 1.38).clamp(15.0, 40.0);
-
-            let Ok(fmt) = create_text_format(
-                &self.dwrite_factory,
-                font_size,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            ) else {
+            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
                 return;
             };
-            let wide: Vec<u16> = label.encode_utf16().collect();
-            let text_w = self
-                .dwrite_factory
-                .CreateTextLayout(&wide, &fmt, (w - 28.0).max(40.0), 40.0 * k)
-                .ok()
-                .and_then(|layout| {
-                    let mut m = Default::default();
-                    layout.GetMetrics(&mut m).ok()?;
-                    Some(m.width)
-                })
-                .unwrap_or(104.0 * k);
-
-            let gap = 13.0 * k;
-            let total_w = icon_sz + gap + text_w;
-            let start_x = ((w - total_w) * 0.5).max(12.0);
-            let row_cy = h * 0.43;
-
-            let icon_col = if active {
-                text_primary
-            } else if is_dark {
-                color(1.0, 1.0, 1.0, 0.82)
-            } else {
-                color(0.08, 0.08, 0.10, 0.82)
-            };
-
-            self.draw_lock_icon(
-                rt,
-                start_x + icon_sz * 0.5,
-                row_cy,
-                icon_sz,
-                active,
-                icon_col,
+            let s = size / 24.0;
+            let stroke = 1.8 * s;
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx, cy),
+                    radiusX: 4.5 * s,
+                    radiusY: 4.5 * s,
+                },
+                &brush,
+                stroke,
+                &self.stroke_round,
             );
-
-            if let Ok(tb) = rt.CreateSolidColorBrush(&text_primary, None) {
-                let tr = rect(
-                    start_x + icon_sz + gap,
-                    row_cy - font_size * 0.95,
-                    w - 8.0,
-                    row_cy + font_size * 0.95,
-                );
-                rt.DrawText(
-                    &wide,
-                    &fmt,
-                    &tr,
-                    &tb,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sin_a, cos_a) = ang.sin_cos();
+                rt.DrawLine(
+                    pt(cx + cos_a * 7.6 * s, cy + sin_a * 7.6 * s),
+                    pt(cx + cos_a * 10.2 * s, cy + sin_a * 10.2 * s),
+                    &brush,
+                    stroke,
+                    &self.stroke_round,
                 );
             }
+        }
 
-            // Signature centered bottom indicator bar:
-            // ON: sleek wider vibrant accent pill; OFF: shorter soft pastel accent tint
-            let bar_w = if active {
-                (74.0 * k).clamp(46.0, w * 0.58)
-            } else {
-                (48.0 * k).clamp(32.0, w * 0.42)
+        unsafe fn draw_mic_icon(
+            &self,
+            rt: &ID2D1HwndRenderTarget,
+            cx: f32,
+            cy: f32,
+            size: f32,
+            muted: bool,
+            col: D2D1_COLOR_F,
+        ) {
+            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+                return;
             };
-            let bar_h = (3.6 * k).clamp(3.0, 6.5);
-            let bar_l = (w - bar_w) * 0.5;
-            let bar_t = h - (10.5 * k).clamp(8.0, 18.0);
-            let bar_col = if active {
-                accent
-            } else {
-                color(accent.r, accent.g, accent.b, if is_dark { 0.34 } else { 0.28 })
-            };
+            let s = size / 24.0;
+            let ox = cx - size * 0.5;
+            let oy = cy - size * 0.5;
+            let stroke = 1.85 * s;
 
-            if let Ok(bb) = rt.CreateSolidColorBrush(&bar_col, None) {
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: rect(bar_l, bar_t, bar_l + bar_w, bar_t + bar_h),
-                        radiusX: bar_h * 0.5,
-                        radiusY: bar_h * 0.5,
-                    },
-                    &bb,
+            // Mic capsule
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(ox + 9.0 * s, oy + 2.8 * s, ox + 15.0 * s, oy + 13.5 * s),
+                    radiusX: 3.0 * s,
+                    radiusY: 3.0 * s,
+                },
+                &brush,
+                stroke,
+                &self.stroke_round,
+            );
+            // U cradle arc
+            if let Ok(geo) = self.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(pt(ox + 5.5 * s, oy + 10.8 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: pt(ox + 18.5 * s, oy + 10.8 * s),
+                        size: D2D_SIZE_F {
+                            width: 6.5 * s,
+                            height: 6.5 * s,
+                        },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                }
+                rt.DrawGeometry(&geo, &brush, stroke, &self.stroke_round);
+            }
+            // Stand
+            rt.DrawLine(
+                pt(ox + 12.0 * s, oy + 17.4 * s),
+                pt(ox + 12.0 * s, oy + 21.2 * s),
+                &brush,
+                stroke,
+                &self.stroke_round,
+            );
+            rt.DrawLine(
+                pt(ox + 8.5 * s, oy + 21.2 * s),
+                pt(ox + 15.5 * s, oy + 21.2 * s),
+                &brush,
+                stroke,
+                &self.stroke_round,
+            );
+
+            if muted {
+                rt.DrawLine(
+                    pt(ox + 3.5 * s, oy + 3.5 * s),
+                    pt(ox + 20.5 * s, oy + 20.5 * s),
+                    &brush,
+                    stroke * 1.1,
+                    &self.stroke_round,
                 );
             }
         }
@@ -1019,19 +1680,146 @@ pub mod imp {
             }
         }
 
+        unsafe fn draw_music_note_icon(
+            &self,
+            rt: &ID2D1HwndRenderTarget,
+            cx: f32,
+            cy: f32,
+            size: f32,
+            col: D2D1_COLOR_F,
+        ) {
+            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+                return;
+            };
+            let s = size / 24.0;
+            let ox = cx - size * 0.5;
+            let oy = cy - size * 0.5;
+            rt.DrawLine(
+                pt(ox + 9.0 * s, oy + 17.5 * s),
+                pt(ox + 9.0 * s, oy + 6.0 * s),
+                &brush,
+                2.0 * s,
+                &self.stroke_round,
+            );
+            rt.DrawLine(
+                pt(ox + 9.0 * s, oy + 6.0 * s),
+                pt(ox + 19.0 * s, oy + 4.0 * s),
+                &brush,
+                2.0 * s,
+                &self.stroke_round,
+            );
+            rt.DrawLine(
+                pt(ox + 19.0 * s, oy + 4.0 * s),
+                pt(ox + 19.0 * s, oy + 15.5 * s),
+                &brush,
+                2.0 * s,
+                &self.stroke_round,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE { point: pt(ox + 7.0 * s, oy + 18.0 * s), radiusX: 2.6 * s, radiusY: 2.0 * s },
+                &brush,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE { point: pt(ox + 17.0 * s, oy + 16.0 * s), radiusX: 2.6 * s, radiusY: 2.0 * s },
+                &brush,
+            );
+        }
+
+        unsafe fn draw_play_pause_icon(
+            &self,
+            rt: &ID2D1HwndRenderTarget,
+            cx: f32,
+            cy: f32,
+            size: f32,
+            is_playing: bool,
+            col: D2D1_COLOR_F,
+        ) {
+            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+                return;
+            };
+            let r = size * 0.5;
+            if is_playing {
+                let bw = 2.6;
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: rect(cx - 4.2, cy - r + 1.0, cx - 4.2 + bw, cy + r - 1.0), radiusX: 1.2, radiusY: 1.2 },
+                    &brush,
+                );
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: rect(cx + 1.6, cy - r + 1.0, cx + 1.6 + bw, cy + r - 1.0), radiusX: 1.2, radiusY: 1.2 },
+                    &brush,
+                );
+            } else if let Ok(geo) = self.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(pt(cx - r * 0.55, cy - r * 0.85), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLines(&[
+                        pt(cx + r * 0.85, cy),
+                        pt(cx - r * 0.55, cy + r * 0.85),
+                    ]);
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                }
+                rt.FillGeometry(&geo, &brush, None);
+            }
+        }
+
+        unsafe fn draw_skip_icon(
+            &self,
+            rt: &ID2D1HwndRenderTarget,
+            cx: f32,
+            cy: f32,
+            size: f32,
+            next: bool,
+            col: D2D1_COLOR_F,
+        ) {
+            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+                return;
+            };
+            let r = size * 0.45;
+            if let Ok(geo) = self.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    if next {
+                        sink.BeginFigure(pt(cx - r, cy - r), D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLines(&[pt(cx + r * 0.45, cy), pt(cx - r, cy + r)]);
+                    } else {
+                        sink.BeginFigure(pt(cx + r, cy - r), D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLines(&[pt(cx - r * 0.45, cy), pt(cx + r, cy + r)]);
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                }
+                rt.FillGeometry(&geo, &brush, None);
+            }
+            let bar_x = if next { cx + r * 0.72 } else { cx - r * 0.72 };
+            rt.DrawLine(
+                pt(bar_x, cy - r),
+                pt(bar_x, cy + r),
+                &brush,
+                1.8,
+                &self.stroke_round,
+            );
+        }
+
         fn apply_slider_from_x(&mut self, dip_x: f32) {
             let track_l = self.slider_rect.left + 4.0;
             let track_r = self.slider_rect.right - 4.0;
             let width = (track_r - track_l).max(1.0);
             let frac = ((dip_x - track_l) / width).clamp(0.0, 1.0);
             let level = (frac * 100.0).round() as u32;
-            if let Some(FlyoutContent::Volume(ref mut v)) = self.content {
-                v.volume = level;
-                if level > 0 {
-                    v.muted = false;
+
+            match self.content {
+                Some(FlyoutContent::Volume(ref mut v)) => {
+                    v.volume = level;
+                    if level > 0 {
+                        v.muted = false;
+                    }
+                    self.audio.set_volume(level);
                 }
+                Some(FlyoutContent::Brightness(ref mut b)) => {
+                    b.level = level;
+                    let _ = self.brightness.set_level(level);
+                }
+                _ => return,
             }
-            self.audio.set_volume(level);
             unsafe {
                 let _ = InvalidateRect(self.hwnd, None, false);
             }
@@ -1075,7 +1863,54 @@ pub mod imp {
                         && !st.dragging_slider
                         && st.resizing_edge == ResizeEdge::None
                     {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        if st.config.enable_animations {
+                            st.anim_phase = AnimPhase::Exiting;
+                            st.anim_start = Instant::now();
+                            let _ = SetTimer(hwnd, TIMER_ANIM, 12, None);
+                        } else {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
+                    }
+                } else if wparam.0 == TIMER_ANIM {
+                    let elapsed = st.anim_start.elapsed().as_secs_f32() * 1000.0;
+                    match st.anim_phase {
+                        AnimPhase::Entering => {
+                            let t = (elapsed / ANIM_IN_MS).clamp(0.0, 1.0);
+                            let eased = 1.0 - (1.0 - t).powi(3);
+                            let cur_y = st.anim_start_y
+                                + ((st.anim_target_y - st.anim_start_y) as f32 * eased).round()
+                                    as i32;
+                            st.content_alpha = 0.15 + 0.85 * eased;
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                st.anim_x,
+                                cur_y,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOSIZE,
+                            );
+                            st.paint();
+                            if t >= 1.0 {
+                                st.anim_phase = AnimPhase::Idle;
+                                st.content_alpha = 1.0;
+                                let _ = KillTimer(hwnd, TIMER_ANIM);
+                            }
+                        }
+                        AnimPhase::Exiting => {
+                            let t = (elapsed / ANIM_OUT_MS).clamp(0.0, 1.0);
+                            st.content_alpha = (1.0 - t).max(0.0);
+                            st.paint();
+                            if t >= 1.0 {
+                                st.anim_phase = AnimPhase::Idle;
+                                st.content_alpha = 1.0;
+                                let _ = KillTimer(hwnd, TIMER_ANIM);
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                            }
+                        }
+                        AnimPhase::Idle => {
+                            let _ = KillTimer(hwnd, TIMER_ANIM);
+                        }
                     }
                 }
                 LRESULT(0)
@@ -1084,6 +1919,13 @@ pub mod imp {
                 if st.resizing_edge != ResizeEdge::None {
                     st.handle_edge_drag();
                     return LRESULT(0);
+                }
+
+                // Cancel exit animation if mouse re-enters flyout
+                if st.anim_phase == AnimPhase::Exiting {
+                    st.anim_phase = AnimPhase::Idle;
+                    st.content_alpha = 1.0;
+                    let _ = KillTimer(hwnd, TIMER_ANIM);
                 }
 
                 let scale = st.dpi as f32 / 96.0;
@@ -1104,6 +1946,7 @@ pub mod imp {
                 let was_hovered = st.hovered;
                 let was_hover_mute = st.hover_mute;
                 let prev_edge = st.hover_edge;
+                let prev_media_btn = st.hover_media_btn;
 
                 st.hovered = true;
                 st.hover_edge = if st.dragging_slider {
@@ -1113,6 +1956,15 @@ pub mod imp {
                 };
                 st.hover_mute =
                     st.hover_edge == ResizeEdge::None && point_in_rect(dip_x, dip_y, st.mute_rect);
+                st.hover_media_btn = if point_in_rect(dip_x, dip_y, st.media_prev_rect) {
+                    0
+                } else if point_in_rect(dip_x, dip_y, st.media_play_rect) {
+                    1
+                } else if point_in_rect(dip_x, dip_y, st.media_next_rect) {
+                    2
+                } else {
+                    -1
+                };
                 let _ = KillTimer(hwnd, TIMER_AUTOHIDE);
 
                 if st.hover_edge != prev_edge {
@@ -1121,7 +1973,10 @@ pub mod imp {
 
                 if st.dragging_slider {
                     st.apply_slider_from_x(dip_x);
-                } else if !was_hovered || was_hover_mute != st.hover_mute || prev_edge != st.hover_edge
+                } else if !was_hovered
+                    || was_hover_mute != st.hover_mute
+                    || prev_edge != st.hover_edge
+                    || prev_media_btn != st.hover_media_btn
                 {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -1130,12 +1985,19 @@ pub mod imp {
             WM_MOUSELEAVE => {
                 st.hovered = false;
                 st.hover_mute = false;
+                st.hover_media_btn = -1;
                 st.hover_edge = ResizeEdge::None;
                 st.tracking_leave = false;
                 if !st.dragging_slider && st.resizing_edge == ResizeEdge::None {
                     let dur = st.config.duration_ms.min(1000) as u32;
                     let _ = SetTimer(hwnd, TIMER_AUTOHIDE, dur, None);
                     let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                if matches!(st.content, Some(FlyoutContent::Volume(_))) {
+                    st.show_output_device_menu();
                 }
                 LRESULT(0)
             }
@@ -1155,14 +2017,37 @@ pub mod imp {
                     return LRESULT(0);
                 }
 
-                if matches!(st.content, Some(FlyoutContent::Volume(_))) {
-                    if point_in_rect(dip_x, dip_y, st.mute_rect) {
-                        st.audio.toggle_mute();
-                    } else if point_in_rect(dip_x, dip_y, st.slider_rect) {
-                        st.dragging_slider = true;
-                        let _ = SetCapture(hwnd);
-                        st.apply_slider_from_x(dip_x);
+                match st.content {
+                    Some(FlyoutContent::Volume(_)) => {
+                        if point_in_rect(dip_x, dip_y, st.device_rect) {
+                            st.show_output_device_menu();
+                        } else if point_in_rect(dip_x, dip_y, st.mute_rect) {
+                            st.audio.toggle_mute();
+                        } else if point_in_rect(dip_x, dip_y, st.slider_rect) {
+                            st.dragging_slider = true;
+                            let _ = SetCapture(hwnd);
+                            st.apply_slider_from_x(dip_x);
+                        }
                     }
+                    Some(FlyoutContent::Brightness(_)) => {
+                        if point_in_rect(dip_x, dip_y, st.slider_rect) {
+                            st.dragging_slider = true;
+                            let _ = SetCapture(hwnd);
+                            st.apply_slider_from_x(dip_x);
+                        }
+                    }
+                    Some(FlyoutContent::Media(ref mut m)) => {
+                        if point_in_rect(dip_x, dip_y, st.media_prev_rect) {
+                            std::thread::spawn(media::media_previous);
+                        } else if point_in_rect(dip_x, dip_y, st.media_play_rect) {
+                            m.is_playing = !m.is_playing;
+                            std::thread::spawn(media::media_toggle_play_pause);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        } else if point_in_rect(dip_x, dip_y, st.media_next_rect) {
+                            std::thread::spawn(media::media_next);
+                        }
+                    }
+                    _ => {}
                 }
                 LRESULT(0)
             }
@@ -1171,7 +2056,6 @@ pub mod imp {
                     st.resizing_edge = ResizeEdge::None;
                     let _ = ReleaseCapture();
 
-                    // Persist new logical dimensions (normalized back to 100% scale base)
                     let user_scale = (st.config.flyout_scale as f32 / 100.0).clamp(0.7, 1.8);
                     let is_vol = matches!(st.content, Some(FlyoutContent::Volume(_)));
                     let base_w = (st.logical_w / user_scale).round() as u16;
@@ -1197,19 +2081,79 @@ pub mod imp {
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
-                if matches!(st.content, Some(FlyoutContent::Volume(_))) {
-                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                    let step = st.config.volume_scroll_step.max(1) as i32;
-                    if delta > 0 {
-                        st.audio.step_volume(step);
-                    } else if delta < 0 {
-                        st.audio.step_volume(-step);
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                let step = st.config.volume_scroll_step.max(1) as i32;
+                match st.content {
+                    Some(FlyoutContent::Volume(_)) => {
+                        if delta > 0 {
+                            st.audio.step_volume(step);
+                        } else if delta < 0 {
+                            st.audio.step_volume(-step);
+                        }
                     }
+                    Some(FlyoutContent::Brightness(_)) => {
+                        if delta > 0 {
+                            st.brightness.step_level(step.max(5));
+                        } else if delta < 0 {
+                            st.brightness.step_level(-step.max(5));
+                        }
+                    }
+                    _ => {}
                 }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+
+    unsafe fn decode_wic_bitmap_to_d2d(
+        rt: &ID2D1HwndRenderTarget,
+        bytes: &[u8],
+    ) -> Option<ID2D1Bitmap> {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        converter.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+        let stride = w * 4;
+        let mut pixels = vec![0u8; (stride * h) as usize];
+        converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        rt.CreateBitmap(
+            D2D_SIZE_U { width: w, height: h },
+            Some(pixels.as_ptr() as *const c_void),
+            stride,
+            &props,
+        )
+        .ok()
     }
 
     fn flyout_dimensions(config: &AppConfig, content: &FlyoutContent) -> (f32, f32) {
@@ -1228,9 +2172,19 @@ pub mod imp {
                     .clamp(38.0, 180.0);
                 (w, h)
             }
-            FlyoutContent::LockKey(_) => {
+            FlyoutContent::LockKey(_) | FlyoutContent::Microphone(_) => {
                 let w = (config.lock_width as f32 * scale * compact_factor).clamp(140.0, 560.0);
                 let h = (config.lock_height as f32 * scale * compact_factor).clamp(40.0, 180.0);
+                (w, h)
+            }
+            FlyoutContent::Brightness(_) => {
+                let w = (config.volume_width as f32 * scale * compact_factor).clamp(160.0, 620.0);
+                let h = (config.volume_height as f32 * scale * compact_factor).clamp(38.0, 180.0);
+                (w, h)
+            }
+            FlyoutContent::Media(_) => {
+                let w = (316.0 * scale * compact_factor).clamp(240.0, 520.0);
+                let h = (88.0 * scale * compact_factor).clamp(72.0, 140.0);
                 (w, h)
             }
         }
@@ -1363,11 +2317,17 @@ pub mod imp {
         factory: &IDWriteFactory,
         size: f32,
         align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+        semi_bold: bool,
     ) -> windows::core::Result<IDWriteTextFormat> {
+        let weight = if semi_bold {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        };
         let fmt = factory.CreateTextFormat(
             w!("Segoe UI Variable"),
             None,
-            DWRITE_FONT_WEIGHT_NORMAL,
+            weight,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
@@ -1385,6 +2345,24 @@ pub mod imp {
             let _ = fmt.SetTrimming(&trim, &ellipsis);
         }
         Ok(fmt)
+    }
+
+    unsafe fn measure_text_width(
+        factory: &IDWriteFactory,
+        wide: &[u16],
+        fmt: &IDWriteTextFormat,
+        max_w: f32,
+        max_h: f32,
+    ) -> f32 {
+        factory
+            .CreateTextLayout(wide, fmt, max_w.max(40.0), max_h)
+            .ok()
+            .and_then(|layout| {
+                let mut m = Default::default();
+                layout.GetMetrics(&mut m).ok()?;
+                Some(m.width)
+            })
+            .unwrap_or(104.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1458,10 +2436,6 @@ pub mod imp {
     fn point_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
         x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
     }
-
-    #[allow(dead_code)]
-    const _CENTER: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT =
-        DWRITE_TEXT_ALIGNMENT_CENTER;
 }
 
 #[cfg(windows)]

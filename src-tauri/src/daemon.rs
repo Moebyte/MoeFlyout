@@ -1,19 +1,22 @@
-//! Pure Win32 daemon process: zero Tauri, zero WebView2, ~10-15 MB RAM idle.
+//! Pure Win32 daemon process: zero Tauri, zero WebView2, ~3 MB RAM idle.
 //! Spawns `--ui` child process on demand only when the user opens Settings.
 
 #[cfg(windows)]
 pub mod imp {
     use crate::audio::AudioController;
+    use crate::brightness::{BrightnessController, BrightnessState};
     use crate::config::AppConfig;
     use crate::flyout_native::{FlyoutContent, NativeFlyout};
     use crate::ipc::{
         generate_session_token, spawn_ipc_server, IpcCommand, RuntimeInfo, UiNavRequest,
     };
     use crate::keyboard::{self, KeyboardEvent, LockKeyEvent, LockKeyKind};
+    use crate::media::{self, MediaState};
     use crate::theme;
     use crate::win_tray::{
-        NativeTray, CMD_CHECK_UPDATE, CMD_OPEN_ABOUT, CMD_OPEN_SETTINGS, CMD_PREVIEW_LOCK,
-        CMD_PREVIEW_VOLUME, CMD_QUIT, CMD_TOGGLE_AUTOSTART, WM_TRAY_CALLBACK,
+        NativeTray, CMD_CHECK_UPDATE, CMD_DEVICE_BASE, CMD_OPEN_ABOUT, CMD_OPEN_SETTINGS,
+        CMD_PREVIEW_LOCK, CMD_PREVIEW_VOLUME, CMD_QUIT, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_MIC,
+        WM_TRAY_CALLBACK,
     };
     use parking_lot::{Mutex, RwLock};
     use std::collections::VecDeque;
@@ -34,21 +37,38 @@ pub mod imp {
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
+    use windows::Win32::UI::Shell::{
+        SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+        QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
         GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
         SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, GWLP_USERDATA, MSG,
-        SW_RESTORE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-        WM_RBUTTONUP, WNDCLASSW,
+        SW_RESTORE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DWMCOLORIZATIONCOLORCHANGED,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW,
     };
 
     const WM_SHOW_FLYOUT: u32 = WM_APP + 20;
+    const WM_SHUTDOWN_DAEMON: u32 = WM_APP + 21;
 
     fn now_millis() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
+    }
+
+    fn is_fullscreen_active() -> bool {
+        unsafe {
+            SHQueryUserNotificationState()
+                .map(|s| {
+                    s == QUNS_BUSY
+                        || s == QUNS_RUNNING_D3D_FULL_SCREEN
+                        || s == QUNS_PRESENTATION_MODE
+                })
+                .unwrap_or(false)
+        }
     }
 
     struct SingleInstanceGuard(HANDLE);
@@ -71,10 +91,16 @@ pub mod imp {
         }
     }
 
+    struct PendingShow {
+        content: FlyoutContent,
+        bypass_fullscreen: bool,
+    }
+
     struct SharedCore {
         config: RwLock<AppConfig>,
         audio: AudioController,
-        pending: Mutex<VecDeque<FlyoutContent>>,
+        brightness: BrightnessController,
+        pending: Mutex<VecDeque<PendingShow>>,
         daemon_hwnd: AtomicU64,
         last_volume_emit_ms: AtomicU64,
         startup_ready: AtomicBool,
@@ -85,7 +111,7 @@ pub mod imp {
     }
 
     impl SharedCore {
-        fn enqueue_flyout(&self, content: FlyoutContent) {
+        fn enqueue_flyout(&self, content: FlyoutContent, bypass_fullscreen: bool) {
             if matches!(content, FlyoutContent::Volume(_)) {
                 self.last_volume_emit_ms
                     .store(now_millis(), Ordering::SeqCst);
@@ -93,7 +119,10 @@ pub mod imp {
             {
                 let mut q = self.pending.lock();
                 q.clear();
-                q.push_back(content);
+                q.push_back(PendingShow {
+                    content,
+                    bypass_fullscreen,
+                });
             }
             let raw = self.daemon_hwnd.load(Ordering::SeqCst);
             if raw != 0 {
@@ -149,6 +178,20 @@ pub mod imp {
                 }
             }
         }
+
+        fn request_shutdown(&self) {
+            let raw = self.daemon_hwnd.load(Ordering::SeqCst);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut _),
+                        WM_SHUTDOWN_DAEMON,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
     }
 
     struct DaemonWndData {
@@ -156,6 +199,12 @@ pub mod imp {
         flyout: NativeFlyout,
         tray: NativeTray,
         wm_taskbar_created: u32,
+    }
+
+    fn sync_keyboard_settings(cfg: &AppConfig) {
+        keyboard::set_intercept_volume_keys(cfg.volume_enabled && cfg.intercept_volume_keys);
+        keyboard::set_media_keys_enabled(cfg.media_enabled);
+        keyboard::set_mic_hotkey(cfg.mic_mute_enabled, &cfg.mic_mute_hotkey);
     }
 
     pub fn run_daemon() {
@@ -169,26 +218,38 @@ pub mod imp {
 
         let mut initial_config = AppConfig::load();
         initial_config.auto_start = theme::get_auto_start();
-        keyboard::set_intercept_volume_keys(
-            initial_config.volume_enabled && initial_config.intercept_volume_keys,
-        );
+        initial_config.elevated_auto_start = theme::get_elevated_auto_start();
+        sync_keyboard_settings(&initial_config);
 
         let token = generate_session_token();
-
-        // Build placeholder shared core after audio controller is created
         let core_holder: Arc<Mutex<Option<Arc<SharedCore>>>> = Arc::new(Mutex::new(None));
-        let holder_audio = Arc::clone(&core_holder);
 
+        let holder_audio = Arc::clone(&core_holder);
         let audio = AudioController::start(move |vol_state| {
-            let core_opt = holder_audio.lock().clone();
-            let Some(core) = core_opt else { return };
+            let Some(core) = holder_audio.lock().clone() else {
+                return;
+            };
             if !core.startup_ready.load(Ordering::SeqCst) {
                 return;
             }
             if !core.config.read().volume_enabled {
                 return;
             }
-            core.enqueue_flyout(FlyoutContent::Volume(vol_state));
+            core.enqueue_flyout(FlyoutContent::Volume(vol_state), false);
+        });
+
+        let holder_br = Arc::clone(&core_holder);
+        let brightness = BrightnessController::start(initial_config.brightness_enabled, move |br| {
+            let Some(core) = holder_br.lock().clone() else {
+                return;
+            };
+            if !core.startup_ready.load(Ordering::SeqCst) {
+                return;
+            }
+            if !core.config.read().brightness_enabled {
+                return;
+            }
+            core.enqueue_flyout(FlyoutContent::Brightness(br), false);
         });
 
         let holder_ipc = Arc::clone(&core_holder);
@@ -204,6 +265,7 @@ pub mod imp {
         let core = Arc::new(SharedCore {
             config: RwLock::new(initial_config.clone()),
             audio: audio.clone(),
+            brightness: brightness.clone(),
             pending: Mutex::new(VecDeque::new()),
             daemon_hwnd: AtomicU64::new(0),
             last_volume_emit_ms: AtomicU64::new(0),
@@ -215,7 +277,7 @@ pub mod imp {
         });
         *core_holder.lock() = Some(Arc::clone(&core));
 
-        // Start keyboard listener (Lock Keys + Intercepted Volume Keys)
+        // Start global keyboard hook listener
         let core_kb = Arc::clone(&core);
         keyboard::start_keyboard_listener(move |ev| {
             if !core_kb.startup_ready.load(Ordering::SeqCst) {
@@ -243,7 +305,7 @@ pub mod imp {
                         let last = core_fb.last_volume_emit_ms.load(Ordering::SeqCst);
                         if last + 15 < pressed_at {
                             let vol = core_fb.audio.get_state();
-                            core_fb.enqueue_flyout(FlyoutContent::Volume(vol));
+                            core_fb.enqueue_flyout(FlyoutContent::Volume(vol), false);
                         }
                     });
                 }
@@ -258,7 +320,7 @@ pub mod imp {
                         let last = core_fb.last_volume_emit_ms.load(Ordering::SeqCst);
                         if last + 20 < pressed_at {
                             let vol = core_fb.audio.get_state();
-                            core_fb.enqueue_flyout(FlyoutContent::Volume(vol));
+                            core_fb.enqueue_flyout(FlyoutContent::Volume(vol), false);
                         }
                     });
                 }
@@ -275,7 +337,27 @@ pub mod imp {
                     if !allowed || (cfg.lock_only_when_on && !lock_ev.is_on) {
                         return;
                     }
-                    core_kb.enqueue_flyout(FlyoutContent::LockKey(lock_ev));
+                    core_kb.enqueue_flyout(FlyoutContent::LockKey(lock_ev), false);
+                }
+                KeyboardEvent::MicMuteToggle => {
+                    if !cfg.mic_mute_enabled {
+                        return;
+                    }
+                    let mic = core_kb.audio.toggle_mic_mute();
+                    core_kb.enqueue_flyout(FlyoutContent::Microphone(mic), false);
+                }
+                KeyboardEvent::MediaKey => {
+                    if !cfg.media_enabled {
+                        return;
+                    }
+                    let core_m = Arc::clone(&core_kb);
+                    thread::spawn(move || {
+                        // Brief delay so player updates play/pause or track title first
+                        thread::sleep(Duration::from_millis(90));
+                        if let Some(m) = media::query_current_media() {
+                            core_m.enqueue_flyout(FlyoutContent::Media(m), false);
+                        }
+                    });
                 }
             }
         });
@@ -325,7 +407,13 @@ pub mod imp {
                 cfg.sanitize();
                 let _ = cfg.save();
             });
-            let Ok(flyout) = NativeFlyout::new(audio, initial_config, sys_theme, on_resize) else {
+            let Ok(flyout) = NativeFlyout::new(
+                audio,
+                brightness,
+                initial_config,
+                sys_theme,
+                on_resize,
+            ) else {
                 return;
             };
             let tray = NativeTray::new(daemon_hwnd);
@@ -343,7 +431,6 @@ pub mod imp {
                 wnd_data.as_mut() as *mut DaemonWndData as isize,
             );
 
-            // Settle period + trim working set for minimal idle memory footprint
             let core_ready = Arc::clone(&core);
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(400));
@@ -357,7 +444,6 @@ pub mod imp {
                 DispatchMessageW(&msg);
             }
 
-            // Clean up any running --ui child on exit
             if let Some(mut child) = core.ui_child.lock().take() {
                 let _ = child.kill();
             }
@@ -373,18 +459,27 @@ pub mod imp {
             IpcCommand::GetConfig => {
                 let mut cfg = core.config.read().clone();
                 cfg.auto_start = theme::get_auto_start();
+                cfg.elevated_auto_start = theme::get_elevated_auto_start();
                 serde_json::to_value(cfg).map_err(|e| e.to_string())
             }
             IpcCommand::SaveConfig(mut next) => {
                 next.sanitize();
-                let prev_auto = core.config.read().auto_start;
-                if next.auto_start != prev_auto {
+                let (prev_auto, prev_elev) = {
+                    let cur = core.config.read();
+                    (cur.auto_start, cur.elevated_auto_start)
+                };
+                if next.elevated_auto_start != prev_elev {
+                    theme::set_elevated_auto_start(next.elevated_auto_start)?;
+                    if next.elevated_auto_start {
+                        next.auto_start = false;
+                    }
+                } else if next.auto_start != prev_auto {
                     theme::set_auto_start(next.auto_start)?;
                 }
+
                 next.save()?;
-                keyboard::set_intercept_volume_keys(
-                    next.volume_enabled && next.intercept_volume_keys,
-                );
+                sync_keyboard_settings(&next);
+                core.brightness.set_enabled(next.brightness_enabled);
                 *core.config.write() = next.clone();
                 serde_json::to_value(next).map_err(|e| e.to_string())
             }
@@ -398,7 +493,7 @@ pub mod imp {
             }
             IpcCommand::PreviewVolume => {
                 let vol = core.audio.get_state();
-                core.enqueue_flyout(FlyoutContent::Volume(vol));
+                core.enqueue_flyout(FlyoutContent::Volume(vol), true);
                 Ok(serde_json::Value::Null)
             }
             IpcCommand::PreviewLock { key, is_on } => {
@@ -408,12 +503,47 @@ pub mod imp {
                     "insert" => LockKeyKind::Insert,
                     _ => LockKeyKind::CapsLock,
                 };
-                core.enqueue_flyout(FlyoutContent::LockKey(LockKeyEvent { key: kind, is_on }));
+                core.enqueue_flyout(FlyoutContent::LockKey(LockKeyEvent { key: kind, is_on }), true);
+                Ok(serde_json::Value::Null)
+            }
+            IpcCommand::PreviewMic => {
+                let mic = core.audio.get_mic_state();
+                core.enqueue_flyout(FlyoutContent::Microphone(mic), true);
+                Ok(serde_json::Value::Null)
+            }
+            IpcCommand::PreviewBrightness => {
+                let br = core.brightness.get_state();
+                let preview = if br.available {
+                    br
+                } else {
+                    BrightnessState {
+                        level: 70,
+                        available: true,
+                    }
+                };
+                core.enqueue_flyout(FlyoutContent::Brightness(preview), true);
+                Ok(serde_json::Value::Null)
+            }
+            IpcCommand::PreviewMedia => {
+                let core_m = Arc::clone(core);
+                thread::spawn(move || {
+                    let state = media::query_current_media().unwrap_or(MediaState {
+                        title: "MoeFlyout Media Preview".to_string(),
+                        artist: "No active media session".to_string(),
+                        is_playing: true,
+                        thumbnail_bytes: None,
+                    });
+                    core_m.enqueue_flyout(FlyoutContent::Media(state), true);
+                });
                 Ok(serde_json::Value::Null)
             }
             IpcCommand::ConsumeUiNav => {
                 let nav = core.pending_ui_nav.lock().take();
                 serde_json::to_value(nav).map_err(|e| e.to_string())
+            }
+            IpcCommand::ShutdownDaemon => {
+                core.request_shutdown();
+                Ok(serde_json::Value::Null)
             }
         }
     }
@@ -436,12 +566,31 @@ pub mod imp {
         }
 
         match msg {
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                let cfg = data.core.config.read().clone();
+                let sys = theme::get_system_theme();
+                data.flyout.refresh_theme(cfg, sys);
+                LRESULT(0)
+            }
+            WM_SHUTDOWN_DAEMON => {
+                data.tray.remove();
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
             WM_SHOW_FLYOUT => {
-                let content_opt = data.core.pending.lock().pop_front();
-                if let Some(content) = content_opt {
+                let item_opt = data.core.pending.lock().pop_front();
+                if let Some(item) = item_opt {
                     let cfg = data.core.config.read().clone();
+                    let mut force_compact = false;
+                    if !item.bypass_fullscreen && is_fullscreen_active() {
+                        match cfg.fullscreen_mode.as_str() {
+                            "hide" => return LRESULT(0),
+                            "compact" => force_compact = true,
+                            _ => {}
+                        }
+                    }
                     let sys = theme::get_system_theme();
-                    data.flyout.show(content, cfg, sys);
+                    data.flyout.show(item.content, cfg, sys, force_compact);
                 }
                 LRESULT(0)
             }
@@ -449,40 +598,60 @@ pub mod imp {
                 let ev = (lparam.0 & 0xFFFF) as u32;
                 if ev == WM_LBUTTONUP {
                     let vol = data.core.audio.get_state();
-                    data.core.enqueue_flyout(FlyoutContent::Volume(vol));
+                    data.core.enqueue_flyout(FlyoutContent::Volume(vol), true);
                 } else if ev == WM_LBUTTONDBLCLK {
                     data.core.open_settings_ui("general", false);
                 } else if ev == WM_RBUTTONUP {
                     let mut cfg = data.core.config.read().clone();
                     cfg.auto_start = theme::get_auto_start();
-                    if let Some(cmd) = data.tray.show_context_menu(&cfg) {
-                        match cmd {
-                            CMD_OPEN_SETTINGS => data.core.open_settings_ui("general", false),
-                            CMD_CHECK_UPDATE => data.core.open_settings_ui("about", true),
-                            CMD_OPEN_ABOUT => data.core.open_settings_ui("about", false),
-                            CMD_PREVIEW_VOLUME => {
-                                let vol = data.core.audio.get_state();
-                                data.core.enqueue_flyout(FlyoutContent::Volume(vol));
-                            }
-                            CMD_PREVIEW_LOCK => {
-                                data.core.enqueue_flyout(FlyoutContent::LockKey(LockKeyEvent {
-                                    key: LockKeyKind::CapsLock,
-                                    is_on: true,
-                                }));
-                            }
-                            CMD_TOGGLE_AUTOSTART => {
-                                let next = !cfg.auto_start;
-                                if theme::set_auto_start(next).is_ok() {
-                                    let mut guard = data.core.config.write();
-                                    guard.auto_start = next;
-                                    let _ = guard.save();
+                    cfg.elevated_auto_start = theme::get_elevated_auto_start();
+                    let devices = data.core.audio.list_output_devices();
+
+                    if let Some(cmd) = data.tray.show_context_menu(&cfg, &devices) {
+                        if cmd >= CMD_DEVICE_BASE {
+                            let idx = (cmd - CMD_DEVICE_BASE) as usize;
+                            if let Some(dev) = devices.get(idx) {
+                                if !dev.is_default {
+                                    let _ = data.core.audio.set_default_output_device(dev.id.clone());
                                 }
                             }
-                            CMD_QUIT => {
-                                data.tray.remove();
-                                PostQuitMessage(0);
+                        } else {
+                            match cmd {
+                                CMD_OPEN_SETTINGS => data.core.open_settings_ui("general", false),
+                                CMD_CHECK_UPDATE => data.core.open_settings_ui("about", true),
+                                CMD_OPEN_ABOUT => data.core.open_settings_ui("about", false),
+                                CMD_TOGGLE_MIC => {
+                                    let mic = data.core.audio.toggle_mic_mute();
+                                    data.core
+                                        .enqueue_flyout(FlyoutContent::Microphone(mic), true);
+                                }
+                                CMD_PREVIEW_VOLUME => {
+                                    let vol = data.core.audio.get_state();
+                                    data.core.enqueue_flyout(FlyoutContent::Volume(vol), true);
+                                }
+                                CMD_PREVIEW_LOCK => {
+                                    data.core.enqueue_flyout(
+                                        FlyoutContent::LockKey(LockKeyEvent {
+                                            key: LockKeyKind::CapsLock,
+                                            is_on: true,
+                                        }),
+                                        true,
+                                    );
+                                }
+                                CMD_TOGGLE_AUTOSTART => {
+                                    let next = !cfg.auto_start;
+                                    if theme::set_auto_start(next).is_ok() {
+                                        let mut guard = data.core.config.write();
+                                        guard.auto_start = next;
+                                        let _ = guard.save();
+                                    }
+                                }
+                                CMD_QUIT => {
+                                    data.tray.remove();
+                                    PostQuitMessage(0);
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }

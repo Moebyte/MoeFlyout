@@ -6,15 +6,24 @@ import {
   Info,
   Keyboard,
   LayoutGrid,
+  Mic,
   Monitor,
   Moon,
+  Music,
   Palette,
   Sliders,
   Sun,
   Volume2,
 } from "lucide-react";
 import { getText } from "../i18n";
-import type { AppConfig, FlyoutPosition, SystemTheme, ThemeMode } from "../types";
+import type {
+  AppConfig,
+  FlyoutPosition,
+  FullscreenMode,
+  MicHotkeyPreset,
+  SystemTheme,
+  ThemeMode,
+} from "../types";
 import { AboutPage } from "./AboutPage";
 import { MoeFlyoutIcon, MoeFlyoutWordmark } from "./BrandLogos";
 
@@ -59,9 +68,7 @@ const FluentToggle: React.FC<ToggleProps> = ({ checked, onChange }) => (
     aria-checked={checked}
     onClick={() => onChange(!checked)}
     className={`relative inline-flex h-[22px] w-[42px] shrink-0 items-center rounded-full transition-colors cursor-pointer ${
-      checked
-        ? "bg-[#2563EB]"
-        : "bg-slate-300 dark:bg-slate-700"
+      checked ? "bg-[#2563EB]" : "bg-slate-300 dark:bg-slate-700"
     }`}
   >
     <span
@@ -85,6 +92,7 @@ export const SettingsView: React.FC = () => {
     initialNav.checkUpdate ? 1 : 0,
   );
   const [savedNotice, setSavedNotice] = useState(false);
+  const [errorToast, setErrorToast] = useState<string | null>(null);
 
   const loadInitial = async () => {
     const [cfg, th] = await Promise.all([
@@ -148,15 +156,19 @@ export const SettingsView: React.FC = () => {
   const t = getText(config.language);
 
   const updateConfig = async (patch: Partial<AppConfig>) => {
+    const prev = config;
     const next = { ...config, ...patch };
     setConfig(next);
+    setErrorToast(null);
     try {
       const saved = await invoke<AppConfig>("save_config", { newConfig: next });
       setConfig(saved);
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 1400);
     } catch (err) {
-      console.error("Failed to save config:", err);
+      setConfig(prev);
+      setErrorToast(String(err));
+      setTimeout(() => setErrorToast(null), 4000);
     }
   };
 
@@ -200,7 +212,7 @@ export const SettingsView: React.FC = () => {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#F4F7FC] text-slate-900 transition-colors duration-150 dark:bg-slate-950 dark:text-slate-100">
-      {/* Left Navigation Sidebar — aligned with FlowBar / Moebyte design system */}
+      {/* Left Navigation Sidebar */}
       <aside className="flex w-56 shrink-0 flex-col justify-between border-r border-slate-200/90 bg-white/95 p-4 dark:border-slate-800/80 dark:bg-slate-900/70">
         <div>
           <div className="mb-6 flex items-center gap-2.5 px-1.5">
@@ -305,6 +317,12 @@ export const SettingsView: React.FC = () => {
             </div>
           </header>
 
+          {errorToast && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-800 dark:bg-amber-500/10 dark:text-amber-300">
+              {errorToast}
+            </div>
+          )}
+
           {activeTab === "general" && (
             <div className="space-y-5">
               <section>
@@ -365,6 +383,19 @@ export const SettingsView: React.FC = () => {
                       <FluentToggle
                         checked={config.autoStart}
                         onChange={(v) => void updateConfig({ autoStart: v })}
+                      />
+                    }
+                  />
+                  <SettingRow
+                    borderTop
+                    title={t.elevatedAutoStart}
+                    desc={t.elevatedAutoStartDesc}
+                    right={
+                      <FluentToggle
+                        checked={config.elevatedAutoStart}
+                        onChange={(v) =>
+                          void updateConfig({ elevatedAutoStart: v })
+                        }
                       />
                     }
                   />
@@ -646,6 +677,26 @@ export const SettingsView: React.FC = () => {
                   />
                   <SettingRow
                     borderTop
+                    title={t.fullscreenMode}
+                    desc={t.fullscreenModeDesc}
+                    right={
+                      <select
+                        value={config.fullscreenMode}
+                        onChange={(e) =>
+                          void updateConfig({
+                            fullscreenMode: e.target.value as FullscreenMode,
+                          })
+                        }
+                        className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-[#2563EB] cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      >
+                        <option value="allow">{t.fullscreenAllow}</option>
+                        <option value="compact">{t.fullscreenCompact}</option>
+                        <option value="hide">{t.fullscreenHide}</option>
+                      </select>
+                    }
+                  />
+                  <SettingRow
+                    borderTop
                     title={t.compactMode}
                     desc={t.compactModeDesc}
                     right={
@@ -859,6 +910,98 @@ export const SettingsView: React.FC = () => {
                       className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                     >
                       {t.previewInsert}
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              {/* Lightweight Native Extra Modules */}
+              <section>
+                <div className="mb-2 px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                  {t.secExtras}
+                </div>
+                <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs dark:border-slate-800/80 dark:bg-slate-900/75">
+                  <SettingRow
+                    title={t.micMuteEnabled}
+                    desc={t.micMuteEnabledDesc}
+                    right={
+                      <FluentToggle
+                        checked={config.micMuteEnabled}
+                        onChange={(v) =>
+                          void updateConfig({ micMuteEnabled: v })
+                        }
+                      />
+                    }
+                  />
+                  <SettingRow
+                    borderTop
+                    title={t.micMuteHotkey}
+                    right={
+                      <select
+                        value={config.micMuteHotkey}
+                        onChange={(e) =>
+                          void updateConfig({
+                            micMuteHotkey: e.target.value as MicHotkeyPreset,
+                          })
+                        }
+                        className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-[#2563EB] cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      >
+                        <option value="ctrl+alt+m">Ctrl + Alt + M</option>
+                        <option value="ctrl+shift+m">Ctrl + Shift + M</option>
+                        <option value="alt+m">Alt + M</option>
+                        <option value="pause">Pause / Break</option>
+                        <option value="none">{t.micHotkeyNone}</option>
+                      </select>
+                    }
+                  />
+                  <SettingRow
+                    borderTop
+                    title={t.brightnessEnabled}
+                    desc={t.brightnessEnabledDesc}
+                    right={
+                      <FluentToggle
+                        checked={config.brightnessEnabled}
+                        onChange={(v) =>
+                          void updateConfig({ brightnessEnabled: v })
+                        }
+                      />
+                    }
+                  />
+                  <SettingRow
+                    borderTop
+                    title={t.mediaEnabled}
+                    desc={t.mediaEnabledDesc}
+                    right={
+                      <FluentToggle
+                        checked={config.mediaEnabled}
+                        onChange={(v) => void updateConfig({ mediaEnabled: v })}
+                      />
+                    }
+                  />
+                  <div className="flex flex-wrap gap-2 border-t border-slate-100 px-5 py-3.5 dark:border-slate-800/80">
+                    <button
+                      type="button"
+                      onClick={() => void invoke("preview_mic_flyout")}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      <Mic className="h-3.5 w-3.5" />
+                      <span>{t.previewMic}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void invoke("preview_brightness_flyout")}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      <Sun className="h-3.5 w-3.5" />
+                      <span>{t.previewBrightness}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void invoke("preview_media_flyout")}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      <Music className="h-3.5 w-3.5" />
+                      <span>{t.previewMedia}</span>
                     </button>
                   </div>
                 </div>

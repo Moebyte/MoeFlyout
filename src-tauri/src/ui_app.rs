@@ -4,6 +4,7 @@
 use crate::config::AppConfig;
 use crate::ipc::{IpcClient, IpcCommand, RuntimeInfo, UiNavRequest};
 use crate::theme::{self, SystemTheme};
+use crate::updater::{self, UpdateInstallResult};
 use crate::window;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
@@ -23,6 +24,7 @@ fn get_config(state: tauri::State<'_, UiState>) -> Result<AppConfig, String> {
     } else {
         let mut cfg = AppConfig::load();
         cfg.auto_start = theme::get_auto_start();
+        cfg.elevated_auto_start = theme::get_elevated_auto_start();
         Ok(cfg)
     }
 }
@@ -111,10 +113,62 @@ fn preview_lock_flyout(
 }
 
 #[tauri::command]
+fn preview_mic_flyout(state: tauri::State<'_, UiState>) {
+    if let Some(ref ipc) = state.ipc {
+        let _ = ipc.call(IpcCommand::PreviewMic);
+    }
+}
+
+#[tauri::command]
+fn preview_brightness_flyout(state: tauri::State<'_, UiState>) {
+    if let Some(ref ipc) = state.ipc {
+        let _ = ipc.call(IpcCommand::PreviewBrightness);
+    }
+}
+
+#[tauri::command]
+fn preview_media_flyout(state: tauri::State<'_, UiState>) {
+    if let Some(ref ipc) = state.ipc {
+        let _ = ipc.call(IpcCommand::PreviewMedia);
+    }
+}
+
+#[tauri::command]
 fn consume_ui_nav(state: tauri::State<'_, UiState>) -> Option<UiNavRequest> {
     let ipc = state.ipc.as_ref()?;
     let val = ipc.call(IpcCommand::ConsumeUiNav).ok()?;
     serde_json::from_value(val).ok().flatten()
+}
+
+#[tauri::command]
+fn download_and_install_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, UiState>,
+    asset_url: String,
+    sha256sums_url: Option<String>,
+    asset_name: String,
+    is_portable: bool,
+) -> Result<UpdateInstallResult, String> {
+    let result = updater::download_verify_and_prepare(
+        &asset_url,
+        sha256sums_url.as_deref(),
+        &asset_name,
+        is_portable,
+    )?;
+
+    if result.launched {
+        // Gracefully exit daemon & UI so the NSIS installer can replace moeflyout.exe cleanly
+        if let Some(ref ipc) = state.ipc {
+            let _ = ipc.call(IpcCommand::ShutdownDaemon);
+        }
+        let app_clone = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            app_clone.exit(0);
+        });
+    }
+
+    Ok(result)
 }
 
 pub fn run_ui(port: u16, token: String, initial_tab: String, check_update: bool) {
@@ -130,7 +184,6 @@ pub fn run_ui(port: u16, token: String, initial_tab: String, check_update: bool)
         .and_then(|v| serde_json::from_value::<AppConfig>(v).ok())
         .unwrap_or_else(AppConfig::load);
     let initial_dark = resolve_is_dark(&initial_cfg, &theme::get_system_theme());
-
     let url_path = if check_update {
         format!("index.html#settings?tab={initial_tab}&check=1")
     } else {
@@ -146,8 +199,8 @@ pub fn run_ui(port: u16, token: String, initial_tab: String, check_update: bool)
                 WebviewUrl::App(url_path.into()),
             )
             .title("MoeFlyout 设置")
-            .inner_size(820.0, 610.0)
-            .min_inner_size(680.0, 500.0)
+            .inner_size(840.0, 640.0)
+            .min_inner_size(680.0, 520.0)
             .center()
             .resizable(true)
             .visible(true)
@@ -155,7 +208,6 @@ pub fn run_ui(port: u16, token: String, initial_tab: String, check_update: bool)
 
             window::apply_dark_mode_titlebar(&settings_window, initial_dark);
 
-            // Closing the Settings window exits `--ui` completely, freeing 100% of WebView2 RAM!
             let app_handle = app.handle().clone();
             settings_window.on_window_event(move |event| {
                 if let WindowEvent::CloseRequested { .. } = event {
@@ -173,7 +225,11 @@ pub fn run_ui(port: u16, token: String, initial_tab: String, check_update: bool)
             open_external_url,
             preview_volume_flyout,
             preview_lock_flyout,
+            preview_mic_flyout,
+            preview_brightness_flyout,
+            preview_media_flyout,
             consume_ui_nav,
+            download_and_install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MoeFlyout Settings UI");

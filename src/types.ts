@@ -8,12 +8,15 @@ export type FlyoutPosition =
 
 export type ThemeMode = "system" | "dark" | "light";
 export type Language = "zh" | "en";
+export type FullscreenMode = "allow" | "compact" | "hide";
+export type MicHotkeyPreset = "ctrl+alt+m" | "ctrl+shift+m" | "alt+m" | "pause" | "none";
 
 export interface AppConfig {
   language: Language;
   theme: ThemeMode;
   followAccentColor: boolean;
   autoStart: boolean;
+  elevatedAutoStart: boolean;
   updateRepo: string;
 
   flyoutPosition: FlyoutPosition;
@@ -29,6 +32,7 @@ export interface AppConfig {
   fontSize: number;
   enableAnimations: boolean;
   followCursorMonitor: boolean;
+  fullscreenMode: FullscreenMode;
 
   volumeEnabled: boolean;
   interceptVolumeKeys: boolean;
@@ -41,34 +45,15 @@ export interface AppConfig {
   lockScroll: boolean;
   lockInsert: boolean;
   lockOnlyWhenOn: boolean;
+
+  micMuteEnabled: boolean;
+  micMuteHotkey: MicHotkeyPreset;
+
+  brightnessEnabled: boolean;
+  mediaEnabled: boolean;
 }
 
 export interface SystemTheme {
   isDark: boolean;
   accentColor: string;
-}
-
-export interface VolumeState {
-  volume: number;
-  muted: boolean;
-  deviceName: string;
-  available: boolean;
-}
-
-export type LockKeyKind = "capsLock" | "numLock" | "scrollLock" | "insert";
-
-export interface LockKeyEvent {
-  key: LockKeyKind;
-  isOn: boolean;
-}
-
-export type FlyoutContent =
-  | ({ kind: "volume" } & VolumeState)
-  | ({ kind: "lockKey" } & LockKeyEvent);
-
-export interface FlyoutPayload {
-  seq: number;
-  content: FlyoutContent;
-  theme: SystemTheme;
-  config: AppConfig;
 }

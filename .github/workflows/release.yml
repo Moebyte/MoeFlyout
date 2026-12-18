@@ -33,6 +33,10 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --lib
+
       - name: Build Tauri NSIS installer & release binary
         run: npx tauri build --bundles nsis
 

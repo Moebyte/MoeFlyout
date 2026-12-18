@@ -13,6 +13,8 @@ pub struct AppConfig {
     pub follow_accent_color: bool,
     #[serde(default)]
     pub auto_start: bool,
+    #[serde(default)]
+    pub elevated_auto_start: bool,
     #[serde(default = "default_update_repo")]
     pub update_repo: String,
 
@@ -43,6 +45,8 @@ pub struct AppConfig {
     pub enable_animations: bool,
     #[serde(default)]
     pub follow_cursor_monitor: bool,
+    #[serde(default = "default_fullscreen_mode")]
+    pub fullscreen_mode: String,
 
     // Volume flyout settings
     #[serde(default = "default_true")]
@@ -67,6 +71,20 @@ pub struct AppConfig {
     pub lock_insert: bool,
     #[serde(default)]
     pub lock_only_when_on: bool,
+
+    // Microphone mute hotkey & flyout
+    #[serde(default = "default_true")]
+    pub mic_mute_enabled: bool,
+    #[serde(default = "default_mic_hotkey")]
+    pub mic_mute_hotkey: String,
+
+    // Screen brightness flyout (laptop / internal panel)
+    #[serde(default = "default_true")]
+    pub brightness_enabled: bool,
+
+    // Optional ultra-light Direct2D media flyout (WinRT GSMTC, zero WebView2)
+    #[serde(default)]
+    pub media_enabled: bool,
 }
 
 fn default_language() -> String {
@@ -121,6 +139,14 @@ fn default_font_size() -> u16 {
     15
 }
 
+fn default_fullscreen_mode() -> String {
+    "allow".to_string()
+}
+
+fn default_mic_hotkey() -> String {
+    "ctrl+alt+m".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -132,6 +158,7 @@ impl Default for AppConfig {
             theme: default_theme(),
             follow_accent_color: true,
             auto_start: false,
+            elevated_auto_start: false,
             update_repo: default_update_repo(),
             flyout_position: default_position(),
             offset_x: 0,
@@ -146,6 +173,7 @@ impl Default for AppConfig {
             font_size: default_font_size(),
             enable_animations: true,
             follow_cursor_monitor: false,
+            fullscreen_mode: default_fullscreen_mode(),
             volume_enabled: true,
             intercept_volume_keys: true,
             volume_show_device_name: false,
@@ -156,6 +184,10 @@ impl Default for AppConfig {
             lock_scroll: true,
             lock_insert: false,
             lock_only_when_on: false,
+            mic_mute_enabled: true,
+            mic_mute_hotkey: default_mic_hotkey(),
+            brightness_enabled: true,
+            media_enabled: false,
         }
     }
 }
@@ -211,6 +243,7 @@ impl AppConfig {
         self.lock_width = self.lock_width.clamp(160, 480);
         self.lock_height = self.lock_height.clamp(44, 140);
         self.font_size = self.font_size.clamp(10, 28);
+
         if self.update_repo.trim().is_empty() {
             self.update_repo = default_update_repo();
         }
@@ -231,6 +264,15 @@ impl AppConfig {
         if !matches!(self.language.as_str(), "zh" | "en") {
             self.language = default_language();
         }
+        if !matches!(self.fullscreen_mode.as_str(), "allow" | "compact" | "hide") {
+            self.fullscreen_mode = default_fullscreen_mode();
+        }
+        if !matches!(
+            self.mic_mute_hotkey.as_str(),
+            "ctrl+alt+m" | "ctrl+shift+m" | "alt+m" | "pause" | "none"
+        ) {
+            self.mic_mute_hotkey = default_mic_hotkey();
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -241,5 +283,56 @@ impl AppConfig {
         let serialized =
             toml::to_string_pretty(self).map_err(|e| format!("Failed to serialize config: {e}"))?;
         fs::write(&path, serialized).map_err(|e| format!("Failed to write config: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_clamps_out_of_bounds_values() {
+        let mut cfg = AppConfig::default();
+        cfg.duration_ms = 100;
+        cfg.flyout_scale = 500;
+        cfg.volume_width = 10;
+        cfg.font_size = 99;
+        cfg.flyout_position = "invalid".into();
+        cfg.fullscreen_mode = "weird".into();
+        cfg.mic_mute_hotkey = "unknown".into();
+        cfg.update_repo = "   ".into();
+
+        cfg.sanitize();
+
+        assert_eq!(cfg.duration_ms, 800);
+        assert_eq!(cfg.flyout_scale, 180);
+        assert_eq!(cfg.volume_width, 180);
+        assert_eq!(cfg.font_size, 28);
+        assert_eq!(cfg.flyout_position, "bottom-center");
+        assert_eq!(cfg.fullscreen_mode, "allow");
+        assert_eq!(cfg.mic_mute_hotkey, "ctrl+alt+m");
+        assert_eq!(cfg.update_repo, "Moebyte/MoeFlyout");
+    }
+
+    #[test]
+    fn legacy_v01_toml_deserializes_with_safe_defaults() {
+        let legacy = r#"
+            language = "en"
+            theme = "dark"
+            volumeEnabled = true
+            lockCaps = true
+        "#;
+        let mut cfg: AppConfig = toml::from_str(legacy).expect("parse legacy toml");
+        cfg.sanitize();
+        assert_eq!(cfg.language, "en");
+        assert_eq!(cfg.theme, "dark");
+        assert!(cfg.intercept_volume_keys);
+        assert!(cfg.mic_mute_enabled);
+        assert!(cfg.brightness_enabled);
+        assert!(!cfg.media_enabled);
+        assert_eq!(cfg.fullscreen_mode, "allow");
+        assert_eq!(cfg.lock_width, 212);
+        assert_eq!(cfg.lock_height, 60);
+        assert_eq!(cfg.font_size, 15);
     }
 }

@@ -12,14 +12,21 @@ mod imp {
     use super::SystemTheme;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
     };
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const APP_VALUE_NAME: &str = "MoeFlyout";
+    const ELEVATED_TASK_NAME: &str = "MoeFlyoutElevated";
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s)
@@ -72,7 +79,6 @@ mod imp {
         .unwrap_or(0);
         let is_dark = light_theme == 0;
 
-        // DWM AccentColor is stored as 0xAABBGGRR
         let accent_color = read_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "AccentColor")
             .map(|abgr| {
                 let r = (abgr & 0xFF) as u8;
@@ -154,6 +160,52 @@ mod imp {
             result
         }
     }
+
+    pub fn get_elevated_auto_start() -> bool {
+        Command::new("schtasks")
+            .args(["/Query", "/TN", ELEVATED_TASK_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Creates or deletes an elevated ONLOGON scheduled task via UAC-prompted `schtasks`.
+    /// This lets MoeFlyout receive keyboard hooks even when an elevated window (e.g. Task Manager)
+    /// is in the foreground.
+    pub fn set_elevated_auto_start(enabled: bool) -> Result<(), String> {
+        let params = if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Failed to get current exe path: {e}"))?;
+            // Remove regular HKCU Run entry to avoid double-launch on sign-in
+            let _ = set_auto_start(false);
+            format!(
+                "/Create /TN \"{ELEVATED_TASK_NAME}\" /TR \"\\\"{}\\\"\" /SC ONLOGON /RL HIGHEST /F",
+                exe.display()
+            )
+        } else {
+            format!("/Delete /TN \"{ELEVATED_TASK_NAME}\" /F")
+        };
+
+        let verb_w = to_wide("runas");
+        let file_w = to_wide("schtasks.exe");
+        let params_w = to_wide(&params);
+
+        let ret = unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                PCWSTR(verb_w.as_ptr()),
+                PCWSTR(file_w.as_ptr()),
+                PCWSTR(params_w.as_ptr()),
+                PCWSTR::null(),
+                SW_HIDE,
+            )
+        };
+        if (ret.0 as isize) <= 32 {
+            return Err("Elevated task update was cancelled or denied by UAC".to_string());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]
@@ -174,6 +226,17 @@ mod imp {
     pub fn set_auto_start(_enabled: bool) -> Result<(), String> {
         Ok(())
     }
+
+    pub fn get_elevated_auto_start() -> bool {
+        false
+    }
+
+    pub fn set_elevated_auto_start(_enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
 }
 
-pub use imp::{get_auto_start, get_system_theme, set_auto_start};
+pub use imp::{
+    get_auto_start, get_elevated_auto_start, get_system_theme, set_auto_start,
+    set_elevated_auto_start,
+};
