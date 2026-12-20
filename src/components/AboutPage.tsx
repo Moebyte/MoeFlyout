@@ -110,7 +110,7 @@ export const AboutPage: React.FC<Props> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoCheckToken, runtime]);
 
-  const currentVersion = runtime?.version || "0.3.1";
+  const currentVersion = runtime?.version || "0.3.2";
   const repoSlug = (config.updateRepo || "Moebyte/MoeFlyout").trim();
 
   const openUrl = (url: string) => {

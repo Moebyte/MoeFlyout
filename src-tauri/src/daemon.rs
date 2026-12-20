@@ -42,15 +42,19 @@ pub mod imp {
         QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
-        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, GWLP_USERDATA, MSG,
-        SW_RESTORE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DWMCOLORIZATIONCOLORCHANGED,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW,
+        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+        FindWindowW, GetMessageW, GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage,
+        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+        ShowWindow, TranslateMessage, GWLP_USERDATA, MSG, MSGFLT_ALLOW, SW_RESTORE,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
     };
 
     const WM_SHOW_FLYOUT: u32 = WM_APP + 20;
     const WM_SHUTDOWN_DAEMON: u32 = WM_APP + 21;
+    const TIMER_TRAY_RETRY: usize = 1;
+    const TRAY_RETRY_FAST_MS: u32 = 1000;
+    const TRAY_RETRY_SLOW_MS: u32 = 5000;
 
     fn now_millis() -> u64 {
         SystemTime::now()
@@ -200,6 +204,7 @@ pub mod imp {
         flyout: NativeFlyout,
         tray: NativeTray,
         wm_taskbar_created: u32,
+        tray_retry_ticks: u32,
     }
 
     fn sync_keyboard_settings(cfg: &AppConfig) {
@@ -418,14 +423,38 @@ pub mod imp {
             ) else {
                 return;
             };
-            let tray = NativeTray::new(daemon_hwnd);
             let wm_taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+
+            // Allow Shell broadcasts and tray callbacks across UIPI when running elevated
+            // (e.g. via MoeFlyoutElevated Task Scheduler ONLOGON before explorer.exe finishes starting).
+            if wm_taskbar_created != 0 {
+                let _ = ChangeWindowMessageFilterEx(
+                    daemon_hwnd,
+                    wm_taskbar_created,
+                    MSGFLT_ALLOW,
+                    None,
+                );
+            }
+            let _ = ChangeWindowMessageFilterEx(daemon_hwnd, WM_TRAY_CALLBACK, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(daemon_hwnd, WM_SETTINGCHANGE, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(
+                daemon_hwnd,
+                WM_DWMCOLORIZATIONCOLORCHANGED,
+                MSGFLT_ALLOW,
+                None,
+            );
+
+            let tray = NativeTray::new(daemon_hwnd);
+            if !tray.is_added() {
+                let _ = SetTimer(daemon_hwnd, TIMER_TRAY_RETRY, TRAY_RETRY_FAST_MS, None);
+            }
 
             let mut wnd_data = Box::new(DaemonWndData {
                 core: Arc::clone(&core),
                 flyout,
                 tray,
                 wm_taskbar_created,
+                tray_retry_ticks: 0,
             });
             SetWindowLongPtrW(
                 daemon_hwnd,
@@ -566,11 +595,28 @@ pub mod imp {
         let data = &mut *ptr;
 
         if msg == data.wm_taskbar_created && data.wm_taskbar_created != 0 {
-            data.tray.re_add();
+            data.tray_retry_ticks = 0;
+            if data.tray.re_add() {
+                let _ = KillTimer(hwnd, TIMER_TRAY_RETRY);
+            } else {
+                let _ = SetTimer(hwnd, TIMER_TRAY_RETRY, TRAY_RETRY_FAST_MS, None);
+            }
             return LRESULT(0);
         }
 
         match msg {
+            WM_TIMER if wparam.0 == TIMER_TRAY_RETRY => {
+                if data.tray.add() {
+                    let _ = KillTimer(hwnd, TIMER_TRAY_RETRY);
+                    data.tray_retry_ticks = 0;
+                } else {
+                    data.tray_retry_ticks = data.tray_retry_ticks.saturating_add(1);
+                    if data.tray_retry_ticks == 30 {
+                        let _ = SetTimer(hwnd, TIMER_TRAY_RETRY, TRAY_RETRY_SLOW_MS, None);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
                 let cfg = data.core.config.read().clone();
                 let sys = theme::get_system_theme();

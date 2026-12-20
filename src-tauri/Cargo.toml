@@ -1,6 +1,6 @@
 [package]
 name = "moeflyout"
-version = "0.3.1"
+version = "0.3.2"
 description = "Lightweight Rust + Win32 Direct2D + Tauri v2 Fluent 2 flyout for Windows 10/11"
 authors = ["Moebyte"]
 edition = "2021"

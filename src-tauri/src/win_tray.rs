@@ -7,7 +7,8 @@ pub mod imp {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu,
@@ -47,7 +48,11 @@ pub mod imp {
             tray
         }
 
-        pub fn add(&mut self) {
+        pub fn is_added(&self) -> bool {
+            self.added
+        }
+
+        pub fn add(&mut self) -> bool {
             unsafe {
                 let mut nid = NOTIFYICONDATAW {
                     cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -62,12 +67,25 @@ pub mod imp {
                 for (i, ch) in tip.encode_utf16().take(127).enumerate() {
                     nid.szTip[i] = ch;
                 }
-                self.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+                    || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool();
+                self.added = ok;
+                ok
             }
         }
 
-        pub fn re_add(&mut self) {
-            self.add();
+        pub fn re_add(&mut self) -> bool {
+            unsafe {
+                let nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: self.hwnd,
+                    uID: TRAY_UID,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            self.added = false;
+            self.add()
         }
 
         pub fn remove(&mut self) {

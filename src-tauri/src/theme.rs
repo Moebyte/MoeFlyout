@@ -170,18 +170,75 @@ mod imp {
             .unwrap_or(false)
     }
 
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
     /// Creates or deletes an elevated ONLOGON scheduled task via UAC-prompted `schtasks`.
-    /// This lets MoeFlyout receive keyboard hooks even when an elevated window (e.g. Task Manager)
-    /// is in the foreground.
+    /// Uses an explicit task XML so MoeFlyout starts cleanly on batteries, never gets killed
+    /// after 72h (`PT0S`), and waits 2s at logon for `explorer.exe` to initialize the taskbar.
     pub fn set_elevated_auto_start(enabled: bool) -> Result<(), String> {
         let params = if enabled {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("Failed to get current exe path: {e}"))?;
             // Remove regular HKCU Run entry to avoid double-launch on sign-in
             let _ = set_auto_start(false);
+            let exe_escaped = xml_escape(&exe.to_string_lossy());
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>MoeFlyout Elevated Startup</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT2S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>false</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>"{exe_escaped}"</Command>
+    </Exec>
+  </Actions>
+</Task>
+"#
+            );
+            let xml_path = std::env::temp_dir().join("MoeFlyoutElevated.xml");
+            // Task Scheduler expects UTF-16LE with BOM for UTF-16 declared XML
+            let mut bytes = vec![0xFFu8, 0xFEu8];
+            for unit in xml.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            std::fs::write(&xml_path, bytes)
+                .map_err(|e| format!("Failed to write task XML: {e}"))?;
             format!(
-                "/Create /TN \"{ELEVATED_TASK_NAME}\" /TR \"\\\"{}\\\"\" /SC ONLOGON /RL HIGHEST /F",
-                exe.display()
+                "/Create /TN \"{ELEVATED_TASK_NAME}\" /XML \"{}\" /F",
+                xml_path.display()
             )
         } else {
             format!("/Delete /TN \"{ELEVATED_TASK_NAME}\" /F")
