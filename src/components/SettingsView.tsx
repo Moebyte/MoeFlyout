@@ -34,17 +34,26 @@ interface UiNavRequest {
   checkUpdate: boolean;
 }
 
-function parseInitialNav(): { tab: NavTab; checkUpdate: boolean } {
+function parseInitialNav(): {
+  tab: NavTab;
+  checkUpdate: boolean;
+  justUpdated: boolean;
+} {
   const hash = window.location.hash || "";
   const qIdx = hash.indexOf("?");
-  if (qIdx === -1) return { tab: "general", checkUpdate: false };
+  if (qIdx === -1)
+    return { tab: "general", checkUpdate: false, justUpdated: false };
   const params = new URLSearchParams(hash.slice(qIdx + 1));
   const rawTab = params.get("tab");
   const tab: NavTab =
     rawTab === "placement" || rawTab === "features" || rawTab === "about"
       ? rawTab
       : "general";
-  return { tab, checkUpdate: params.get("check") === "1" };
+  return {
+    tab,
+    checkUpdate: params.get("check") === "1",
+    justUpdated: params.get("updated") === "1",
+  };
 }
 
 const POSITIONS: FlyoutPosition[] = [
@@ -1014,6 +1023,7 @@ export const SettingsView: React.FC = () => {
               config={config}
               onUpdate={updateConfig}
               autoCheckToken={autoCheckToken}
+              justUpdated={initialNav.justUpdated}
             />
           )}
         </div>

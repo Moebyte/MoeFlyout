@@ -165,14 +165,14 @@ async fn download_and_install_update(
     .map_err(|e| format!("Updater task failed: {e}"))??;
 
     if result.launched {
-        // Return Ok(result) to WebView first, then gracefully exit daemon & --ui
-        // without relying on WebView2 app.exit(0) which can deadlock on Windows.
+        // Let the user clearly read the verified status banner for ~1s before gracefully exiting
+        // daemon & --ui (bypassing WebView2 app.exit(0) which can deadlock on Windows).
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(180));
+            std::thread::sleep(std::time::Duration::from_millis(1000));
             if let Some(ref client) = ipc {
                 let _ = client.call(IpcCommand::ShutdownDaemon);
             }
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::thread::sleep(std::time::Duration::from_millis(200));
             std::process::exit(0);
         });
     }
@@ -180,7 +180,13 @@ async fn download_and_install_update(
     Ok(result)
 }
 
-pub fn run_ui(port: u16, token: String, initial_tab: String, check_update: bool) {
+pub fn run_ui(
+    port: u16,
+    token: String,
+    initial_tab: String,
+    check_update: bool,
+    just_updated: bool,
+) {
     let ipc = if port != 0 && !token.is_empty() {
         Some(IpcClient::new(port, token))
     } else {
@@ -193,11 +199,14 @@ pub fn run_ui(port: u16, token: String, initial_tab: String, check_update: bool)
         .and_then(|v| serde_json::from_value::<AppConfig>(v).ok())
         .unwrap_or_else(AppConfig::load);
     let initial_dark = resolve_is_dark(&initial_cfg, &theme::get_system_theme());
-    let url_path = if check_update {
-        format!("index.html#settings?tab={initial_tab}&check=1")
-    } else {
-        format!("index.html#settings?tab={initial_tab}")
-    };
+    let mut query_parts = vec![format!("tab={initial_tab}")];
+    if check_update {
+        query_parts.push("check=1".to_string());
+    }
+    if just_updated {
+        query_parts.push("updated=1".to_string());
+    }
+    let url_path = format!("index.html#settings?{}", query_parts.join("&"));
 
     tauri::Builder::default()
         .manage(UiState { ipc })

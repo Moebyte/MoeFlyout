@@ -307,51 +307,132 @@ fn spawn_detached_apply_script(
 $zipPath = '{dl_str}'
 $targetDir = '{dir_str}'
 $targetExe = '{exe_str}'
+$workDir = Split-Path $zipPath
+$logPath = Join-Path $workDir 'update.log'
 
-# 1. Wait cleanly for all old MoeFlyout processes to exit (force after 6s to avoid infinite hang)
-for ($i = 0; $i -lt 24; $i++) {{
-    $running = Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue
-    if (-not $running) {{ break }}
-    Start-Sleep -Milliseconds 250
+function Write-Log([string]$msg) {{
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'
+    Add-Content -Path $logPath -Value "[$ts] $msg" -Encoding UTF8 -ErrorAction SilentlyContinue
 }}
-Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 350
 
-# 2. Extract verified portable ZIP and replace binaries while preserving config.toml & portable.txt
-$extractDir = Join-Path (Split-Path $zipPath) 'extracted'
-Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
-Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+function Show-UpdateError([string]$msg) {{
+    try {{
+        $ws = New-Object -ComObject WScript.Shell
+        [void]$ws.Popup($msg, 0, 'MoeFlyout 自动更新失败', 16)
+    }} catch {{}}
+}}
 
-foreach ($name in @('moeflyout.exe', 'README.md', 'LICENSE')) {{
-    $src = Join-Path $extractDir $name
-    if (Test-Path $src) {{
-        Copy-Item -Path $src -Destination (Join-Path $targetDir $name) -Force
+try {{
+    Write-Log "Portable update started: zip=$zipPath target=$targetExe"
+
+    # 1. Wait cleanly for all old MoeFlyout processes to exit (up to 8s, then force-stop)
+    for ($i = 0; $i -lt 32; $i++) {{
+        $running = Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue
+        if (-not $running) {{ break }}
+        Start-Sleep -Milliseconds 250
     }}
-}}
+    Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 350
 
-Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
-if (Test-Path $targetExe) {{
-    Start-Process -FilePath $targetExe -WorkingDirectory $targetDir
+    # 2. Extract verified portable ZIP and validate binary size
+    $extractDir = Join-Path $workDir 'extracted'
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
+    Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+    $newExe = Join-Path $extractDir 'moeflyout.exe'
+    if (-not (Test-Path $newExe)) {{
+        throw "Extracted archive does not contain moeflyout.exe"
+    }}
+    $newLen = (Get-Item $newExe).Length
+    if ($newLen -lt 102400) {{
+        throw "Extracted moeflyout.exe looks corrupted (size=$newLen bytes)"
+    }}
+    Write-Log "Extracted moeflyout.exe OK ($newLen bytes)"
+
+    # 3. Atomic NTFS rename + retry copy (resilient against Defender/AV transient locks)
+    $backupExe = "$targetExe.old"
+    $replaced = $false
+    $lastErr = $null
+
+    for ($attempt = 1; $attempt -le 15; $attempt++) {{
+        try {{
+            if (Test-Path $backupExe) {{
+                Remove-Item -Force -ErrorAction SilentlyContinue $backupExe
+            }}
+            if (Test-Path $targetExe) {{
+                Move-Item -Path $targetExe -Destination $backupExe -Force
+            }}
+            Copy-Item -Path $newExe -Destination $targetExe -Force
+            if ((Test-Path $targetExe) -and ((Get-Item $targetExe).Length -eq $newLen)) {{
+                $replaced = $true
+                break
+            }}
+        }} catch {{
+            $lastErr = $_.Exception.Message
+            Write-Log "Attempt $attempt failed: $lastErr"
+            if ((-not (Test-Path $targetExe)) -and (Test-Path $backupExe)) {{
+                Move-Item -Path $backupExe -Destination $targetExe -Force -ErrorAction SilentlyContinue
+            }}
+            Start-Sleep -Milliseconds 300
+        }}
+    }}
+
+    if (-not $replaced) {{
+        throw "Failed to replace moeflyout.exe after 15 attempts: $lastErr"
+    }}
+
+    # Best-effort update docs while preserving config.toml & portable.txt
+    foreach ($name in @('README.md', 'LICENSE')) {{
+        $src = Join-Path $extractDir $name
+        if (Test-Path $src) {{
+            Copy-Item -Path $src -Destination (Join-Path $targetDir $name) -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+
+    Remove-Item -Force -ErrorAction SilentlyContinue $backupExe
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
+
+    Write-Log "Replacement succeeded; relaunching $targetExe --post-update"
+    Start-Process -FilePath $targetExe -ArgumentList '--post-update' -WorkingDirectory $targetDir
+}} catch {{
+    $err = $_.Exception.Message
+    Write-Log "FATAL: $err"
+    if (Test-Path $targetExe) {{
+        Start-Process -FilePath $targetExe -WorkingDirectory $targetDir -ErrorAction SilentlyContinue
+    }}
+    Show-UpdateError "自动应用便携版更新失败：`n$err`n`n已尝试恢复原版本，详细日志见：`n$logPath"
 }}
 "#
         )
     } else {
         format!(
-            r#"$ErrorActionPreference = 'SilentlyContinue'
+            r#"$ErrorActionPreference = 'Stop'
 $installer = '{dl_str}'
+$workDir = Split-Path $installer
+$logPath = Join-Path $workDir 'update.log'
 
-# 1. Wait cleanly for all old MoeFlyout processes to exit before launching NSIS setup
-for ($i = 0; $i -lt 24; $i++) {{
-    $running = Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue
-    if (-not $running) {{ break }}
-    Start-Sleep -Milliseconds 250
-}}
-Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
+try {{
+    # 1. Wait cleanly for all old MoeFlyout processes to exit before launching NSIS setup
+    for ($i = 0; $i -lt 32; $i++) {{
+        $running = Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue
+        if (-not $running) {{ break }}
+        Start-Sleep -Milliseconds 250
+    }}
+    Get-Process -Name 'moeflyout' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
 
-# 2. Launch verified NSIS installer cleanly with zero file-lock conflicts
-if (Test-Path $installer) {{
-    Start-Process -FilePath $installer
+    # 2. Launch verified NSIS installer cleanly with zero file-lock conflicts
+    if (Test-Path $installer) {{
+        Start-Process -FilePath $installer
+    }} else {{
+        throw "Installer not found: $installer"
+    }}
+}} catch {{
+    Add-Content -Path $logPath -Value "Installer launch failed: $($_.Exception.Message)" -Encoding UTF8 -ErrorAction SilentlyContinue
+    try {{
+        $ws = New-Object -ComObject WScript.Shell
+        [void]$ws.Popup("启动安装程序失败：$($_.Exception.Message)`n日志：$logPath", 0, 'MoeFlyout 自动更新失败', 16)
+    }} catch {{}}
 }}
 "#
         )

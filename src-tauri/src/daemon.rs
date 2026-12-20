@@ -144,6 +144,10 @@ pub mod imp {
         }
 
         fn open_settings_ui(&self, tab: &str, check_update: bool) {
+            self.open_settings_ui_ext(tab, check_update, false);
+        }
+
+        fn open_settings_ui_ext(&self, tab: &str, check_update: bool, just_updated: bool) {
             let mut guard = self.ui_child.lock();
             if let Some(ref mut child) = *guard {
                 if let Ok(None) = child.try_wait() {
@@ -178,6 +182,9 @@ pub mod imp {
                 ]);
                 if check_update {
                     cmd.arg("--check-update");
+                }
+                if just_updated {
+                    cmd.arg("--updated");
                 }
                 if let Ok(child) = cmd.spawn() {
                     *guard = Some(child);
@@ -214,10 +221,16 @@ pub mod imp {
         keyboard::set_mic_hotkey(cfg.mic_mute_enabled, &cfg.mic_mute_hotkey);
     }
 
-    pub fn run_daemon() {
+    pub fn run_daemon(post_update: bool) {
         let Some(_guard) = acquire_single_instance() else {
             return;
         };
+
+        // Best-effort cleanup of any leftover `.exe.old` from a previous NTFS hot-swap update
+        if let Ok(exe) = std::env::current_exe() {
+            let old_path = exe.with_extension("exe.old");
+            let _ = std::fs::remove_file(old_path);
+        }
 
         unsafe {
             // 守护进程与弹窗均无需文本输入，提前禁用 IME 以避免搜狗等输入法 DLL 注入常驻内存与线程
@@ -470,6 +483,9 @@ pub mod imp {
                 thread::sleep(Duration::from_millis(400));
                 core_ready.startup_ready.store(true, Ordering::SeqCst);
                 let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+                if post_update {
+                    core_ready.open_settings_ui_ext("about", false, true);
+                }
             });
 
             let mut msg = MSG::default();
@@ -720,4 +736,4 @@ pub mod imp {
 pub use imp::run_daemon;
 
 #[cfg(not(windows))]
-pub fn run_daemon() {}
+pub fn run_daemon(_post_update: bool) {}

@@ -22,11 +22,13 @@ pub fn run() {
         let token = find_arg_value(&args, "--ipc-token").unwrap_or_default();
         let tab = find_arg_value(&args, "--tab").unwrap_or_else(|| "general".to_string());
         let check_update = args.iter().any(|a| a == "--check-update");
-        ui_app::run_ui(port, token, tab, check_update);
+        let just_updated = args.iter().any(|a| a == "--updated");
+        ui_app::run_ui(port, token, tab, check_update, just_updated);
         return;
     }
 
-    daemon::run_daemon();
+    let post_update = args.iter().any(|a| a == "--post-update");
+    daemon::run_daemon(post_update);
 }
 
 fn find_arg_value(args: &[String], flag: &str) -> Option<String> {

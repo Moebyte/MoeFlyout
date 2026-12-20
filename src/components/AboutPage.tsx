@@ -48,6 +48,7 @@ interface Props {
   config: AppConfig;
   onUpdate: (patch: Partial<AppConfig>) => Promise<void>;
   autoCheckToken?: number;
+  justUpdated?: boolean;
 }
 
 function compareSemver(a: string, b: string): number {
@@ -71,6 +72,7 @@ export const AboutPage: React.FC<Props> = ({
   config,
   onUpdate,
   autoCheckToken = 0,
+  justUpdated = false,
 }) => {
   const lang = config.language;
   const t = getText(lang);
@@ -110,7 +112,7 @@ export const AboutPage: React.FC<Props> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoCheckToken, runtime]);
 
-  const currentVersion = runtime?.version || "0.3.2";
+  const currentVersion = runtime?.version || "0.3.4";
   const repoSlug = (config.updateRepo || "Moebyte/MoeFlyout").trim();
 
   const openUrl = (url: string) => {
@@ -260,7 +262,7 @@ export const AboutPage: React.FC<Props> = ({
         status: "installed",
         message:
           lang === "zh"
-            ? `SHA-256 校验通过 (${res.verifiedSha256.slice(0, 12)}…)，正在退出旧进程并自动应用新版...`
+            ? `SHA-256 校验通过 (${res.verifiedSha256.slice(0, 12)}…)，即将自动关闭并升级重启，请稍候...`
             : res.message,
       });
     } catch (err) {
@@ -360,6 +362,17 @@ export const AboutPage: React.FC<Props> = ({
             </span>
           </button>
         </div>
+
+        {justUpdated && updateState.status === "idle" && (
+          <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-50/70 px-3.5 py-2.5 text-xs font-medium text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <span>
+              {lang === "zh"
+                ? `已成功无缝升级至 v${currentVersion}！`
+                : `Successfully updated to v${currentVersion}!`}
+            </span>
+          </div>
+        )}
 
         {(updateState.status === "up_to_date" ||
           updateState.status === "installed") && (
