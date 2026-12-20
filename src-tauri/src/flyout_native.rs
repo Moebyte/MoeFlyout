@@ -20,14 +20,15 @@ pub mod imp {
         D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
     };
     use windows::Win32::Graphics::Direct2D::{
-        D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1StrokeStyle,
-        D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-        D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-        D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-        D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-        D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+        D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
+        ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+        D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+        D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
+        D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -129,7 +130,10 @@ pub mod imp {
         d2d_factory: ID2D1Factory,
         dwrite_factory: IDWriteFactory,
         render_target: Option<ID2D1HwndRenderTarget>,
+        solid_brush: Option<ID2D1SolidColorBrush>,
+        wic_factory: Option<IWICImagingFactory>,
         stroke_round: ID2D1StrokeStyle,
+        applied_dark: Option<bool>,
         audio: AudioController,
         brightness: BrightnessController,
         on_resize: OnResizeCallback,
@@ -149,9 +153,10 @@ pub mod imp {
         anim_target_y: i32,
         content_alpha: f32,
 
-        // Cached album art bitmap for Media flyout
+        // Cached album art bitmap for Media flyout (keyed by (len, fnv1a_hash))
         media_bitmap: Option<ID2D1Bitmap>,
-        media_thumb_len: usize,
+        media_thumb_key: Option<(usize, u64)>,
+        media_decode_failed_key: Option<(usize, u64)>,
 
         hovered: bool,
         hover_mute: bool,
@@ -248,7 +253,10 @@ pub mod imp {
                     d2d_factory,
                     dwrite_factory,
                     render_target: None,
+                    solid_brush: None,
+                    wic_factory: None,
                     stroke_round,
+                    applied_dark: Some(is_dark),
                     audio,
                     brightness,
                     on_resize,
@@ -265,7 +273,8 @@ pub mod imp {
                     anim_target_y: 0,
                     content_alpha: 1.0,
                     media_bitmap: None,
-                    media_thumb_len: 0,
+                    media_thumb_key: None,
+                    media_decode_failed_key: None,
                     hovered: false,
                     hover_mute: false,
                     hover_media_btn: -1,
@@ -298,7 +307,10 @@ pub mod imp {
             self.state.config = config;
             self.state.theme = theme;
             unsafe {
-                update_acrylic_theme(self.state.hwnd, is_dark);
+                if self.state.applied_dark != Some(is_dark) {
+                    update_acrylic_theme(self.state.hwnd, is_dark);
+                    self.state.applied_dark = Some(is_dark);
+                }
                 if IsWindowVisible(self.state.hwnd).as_bool() {
                     self.state.paint();
                 }
@@ -328,13 +340,20 @@ pub mod imp {
             let (lw, lh) = flyout_dimensions(&eff_cfg, &content);
             let is_dark = resolve_is_dark(&eff_cfg, &theme);
 
-            // Reset album art cache if media content changed
+            // Reset or release album art cache when media content changes or switches away
             if let FlyoutContent::Media(ref m) = content {
-                let new_len = m.thumbnail_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
-                if new_len != self.state.media_thumb_len || self.state.media_bitmap.is_none() {
+                let new_key = m
+                    .thumbnail_bytes
+                    .as_ref()
+                    .filter(|b| !b.is_empty())
+                    .map(|b| (b.len(), fnv1a_hash(b)));
+                if new_key != self.state.media_thumb_key {
                     self.state.media_bitmap = None;
-                    self.state.media_thumb_len = new_len;
+                    self.state.media_thumb_key = new_key;
+                    self.state.media_decode_failed_key = None;
                 }
+            } else if self.state.media_bitmap.is_some() || self.state.media_thumb_key.is_some() {
+                self.state.release_media_cache();
             }
 
             self.state.content = Some(content);
@@ -373,7 +392,10 @@ pub mod imp {
                     work.bottom - phys_h - oy
                 };
 
-                update_acrylic_theme(hwnd, is_dark);
+                if self.state.applied_dark != Some(is_dark) {
+                    update_acrylic_theme(hwnd, is_dark);
+                    self.state.applied_dark = Some(is_dark);
+                }
 
                 let was_visible = IsWindowVisible(hwnd).as_bool()
                     && self.state.anim_phase != AnimPhase::Exiting;
@@ -443,6 +465,33 @@ pub mod imp {
     }
 
     impl FlyoutState {
+        fn release_media_cache(&mut self) {
+            self.media_bitmap = None;
+            self.media_thumb_key = None;
+            self.media_decode_failed_key = None;
+        }
+
+        fn on_hide(&mut self) {
+            self.release_media_cache();
+            if matches!(self.content, Some(FlyoutContent::Media(_))) {
+                self.content = None;
+            }
+        }
+
+        unsafe fn solid_brush(
+            &mut self,
+            rt: &ID2D1HwndRenderTarget,
+            col: &D2D1_COLOR_F,
+        ) -> Option<ID2D1SolidColorBrush> {
+            if let Some(ref b) = self.solid_brush {
+                b.SetColor(col);
+                return Some(b.clone());
+            }
+            let b = rt.CreateSolidColorBrush(col, None).ok()?;
+            self.solid_brush = Some(b.clone());
+            Some(b)
+        }
+
         unsafe fn ensure_render_target(&mut self, phys_w: u32, phys_h: u32) {
             if let Some(ref rt) = self.render_target {
                 let sz = rt.GetPixelSize();
@@ -455,6 +504,7 @@ pub mod imp {
                         .is_err()
                     {
                         self.render_target = None;
+                        self.solid_brush = None;
                         self.media_bitmap = None;
                     }
                 }
@@ -464,7 +514,9 @@ pub mod imp {
                 }
             }
 
+            // 轻量 HUD 弹窗使用软件渲染目标，避免常驻拉入 NVIDIA 驱动/D3D11（节省数十 MB 内存及大量句柄/线程）
             let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -487,6 +539,7 @@ pub mod imp {
             {
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.render_target = Some(rt);
+                self.solid_brush = None;
                 self.media_bitmap = None;
             }
         }
@@ -676,11 +729,32 @@ pub mod imp {
             let w = self.logical_w;
             let h = self.logical_h;
 
-            // Decode WIC album art bitmap lazily before BeginDraw if needed
+            // Decode WIC album art bitmap lazily before BeginDraw if needed (skip failed keys)
             if let FlyoutContent::Media(ref m) = content {
                 if self.media_bitmap.is_none() {
                     if let Some(ref bytes) = m.thumbnail_bytes {
-                        self.media_bitmap = decode_wic_bitmap_to_d2d(&rt, bytes);
+                        let key = self.media_thumb_key.or_else(|| {
+                            (!bytes.is_empty()).then(|| (bytes.len(), fnv1a_hash(bytes)))
+                        });
+                        if key.is_some() && key != self.media_decode_failed_key {
+                            if self.wic_factory.is_none() {
+                                self.wic_factory = CoCreateInstance(
+                                    &CLSID_WICImagingFactory,
+                                    None,
+                                    CLSCTX_INPROC_SERVER,
+                                )
+                                .ok();
+                            }
+                            let decoded = self
+                                .wic_factory
+                                .as_ref()
+                                .and_then(|f| decode_wic_bitmap_to_d2d(f, &rt, bytes));
+                            if let Some(bmp) = decoded {
+                                self.media_bitmap = Some(bmp);
+                            } else {
+                                self.media_decode_failed_key = key;
+                            }
+                        }
                     }
                 }
             }
@@ -752,6 +826,7 @@ pub mod imp {
 
             if rt.EndDraw(None, None).is_err() {
                 self.render_target = None;
+                self.solid_brush = None;
                 self.media_bitmap = None;
             }
         }
@@ -787,7 +862,7 @@ pub mod imp {
                 ) {
                     let dev_rect = rect(pad_x + 4.0, 6.0 * k, w - pad_x - 4.0, 24.0 * k);
                     self.device_rect = dev_rect;
-                    if let Ok(brush) = rt.CreateSolidColorBrush(&text_muted, None) {
+                    if let Some(brush) = self.solid_brush(rt, &text_muted) {
                         let wide: Vec<u16> = vol.device_name.encode_utf16().collect();
                         rt.DrawText(
                             &wide,
@@ -813,7 +888,7 @@ pub mod imp {
                 } else {
                     color(0.0, 0.0, 0.0, 0.06 * alpha)
                 };
-                if let Ok(hb) = rt.CreateSolidColorBrush(&hover_col, None) {
+                if let Some(hb) = self.solid_brush(rt, &hover_col) {
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: self.mute_rect,
@@ -875,7 +950,7 @@ pub mod imp {
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 false,
             ) {
-                if let Ok(nb) = rt.CreateSolidColorBrush(&num_col, None) {
+                if let Some(nb) = self.solid_brush(rt, &num_col) {
                     let num_str: Vec<u16> = vol.volume.to_string().encode_utf16().collect();
                     let num_w_eff = (num_font_size * 2.05).max(num_w);
                     let num_rect = rect(
@@ -935,7 +1010,7 @@ pub mod imp {
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 false,
             ) {
-                if let Ok(nb) = rt.CreateSolidColorBrush(&text_primary, None) {
+                if let Some(nb) = self.solid_brush(rt, &text_primary) {
                     let num_str: Vec<u16> = br.level.to_string().encode_utf16().collect();
                     let num_w_eff = (num_font_size * 2.05).max(num_w);
                     let num_rect = rect(
@@ -986,7 +1061,7 @@ pub mod imp {
                 color(0.0, 0.0, 0.0, 0.30 * alpha)
             };
 
-            if let Ok(tb) = rt.CreateSolidColorBrush(&track_bg, None) {
+            if let Some(tb) = self.solid_brush(rt, &track_bg) {
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: rect(track_l, track_t, track_r, track_t + track_h),
@@ -999,7 +1074,7 @@ pub mod imp {
 
             let fill_w = track_w * frac.clamp(0.0, 1.0);
             if fill_w > 0.5 {
-                if let Ok(fb) = rt.CreateSolidColorBrush(&fill_col, None) {
+                if let Some(fb) = self.solid_brush(rt, &fill_col) {
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: rect(
@@ -1025,7 +1100,7 @@ pub mod imp {
                     outer_r * 0.50
                 };
 
-                if let Ok(sb) = rt.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 0.20 * alpha), None) {
+                if let Some(sb) = self.solid_brush(rt, &color(0.0, 0.0, 0.0, 0.20 * alpha)) {
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: pt(thumb_x, row_cy + 0.8),
@@ -1040,7 +1115,7 @@ pub mod imp {
                 } else {
                     color(1.0, 1.0, 1.0, alpha)
                 };
-                if let Ok(rb) = rt.CreateSolidColorBrush(&ring_col, None) {
+                if let Some(rb) = self.solid_brush(rt, &ring_col) {
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: pt(thumb_x, row_cy),
@@ -1050,7 +1125,7 @@ pub mod imp {
                         &rb,
                     );
                 }
-                if let Ok(ib) = rt.CreateSolidColorBrush(&fill_col, None) {
+                if let Some(ib) = self.solid_brush(rt, &fill_col) {
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: pt(thumb_x, row_cy),
@@ -1113,7 +1188,7 @@ pub mod imp {
                 icon_col,
             );
 
-            if let Ok(tb) = rt.CreateSolidColorBrush(&text_primary, None) {
+            if let Some(tb) = self.solid_brush(rt, &text_primary) {
                 let tr = rect(
                     start_x + icon_sz + gap,
                     row_cy - font_size * 0.95,
@@ -1149,7 +1224,7 @@ pub mod imp {
                 )
             };
 
-            if let Ok(bb) = rt.CreateSolidColorBrush(&bar_col, None) {
+            if let Some(bb) = self.solid_brush(rt, &bar_col) {
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: rect(bar_l, bar_t, bar_l + bar_w, bar_t + bar_h),
@@ -1217,7 +1292,7 @@ pub mod imp {
 
             self.draw_mic_icon(rt, start_x + icon_sz * 0.5, row_cy, icon_sz, mic.muted, icon_col);
 
-            if let Ok(tb) = rt.CreateSolidColorBrush(&text_primary, None) {
+            if let Some(tb) = self.solid_brush(rt, &text_primary) {
                 let tr = rect(
                     start_x + icon_sz + gap,
                     row_cy - font_size * 0.95,
@@ -1240,7 +1315,7 @@ pub mod imp {
             let bar_t = h - (10.5 * k).clamp(8.0, 18.0);
             let bar_col = if mic.muted { mute_red } else { accent };
 
-            if let Ok(bb) = rt.CreateSolidColorBrush(&bar_col, None) {
+            if let Some(bb) = self.solid_brush(rt, &bar_col) {
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: rect(bar_l, bar_t, bar_l + bar_w, bar_t + bar_h),
@@ -1280,7 +1355,7 @@ pub mod imp {
                 );
             } else {
                 let tile_col = color(accent.r, accent.g, accent.b, 0.22 * alpha);
-                if let Ok(tb) = rt.CreateSolidColorBrush(&tile_col, None) {
+                if let Some(tb) = self.solid_brush(rt, &tile_col) {
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: art_rect,
@@ -1309,7 +1384,7 @@ pub mod imp {
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
             ) {
-                if let Ok(br) = rt.CreateSolidColorBrush(&text_primary, None) {
+                if let Some(br) = self.solid_brush(rt, &text_primary) {
                     let wide: Vec<u16> = m.title.encode_utf16().collect();
                     rt.DrawText(
                         &wide,
@@ -1330,7 +1405,7 @@ pub mod imp {
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     false,
                 ) {
-                    if let Ok(br) = rt.CreateSolidColorBrush(&text_muted, None) {
+                    if let Some(br) = self.solid_brush(rt, &text_muted) {
                         let wide: Vec<u16> = m.artist.encode_utf16().collect();
                         rt.DrawText(
                             &wide,
@@ -1372,7 +1447,7 @@ pub mod imp {
 
             // Prev button
             if self.hover_media_btn == 0 {
-                if let Ok(hb) = rt.CreateSolidColorBrush(&hover_bg, None) {
+                if let Some(hb) = self.solid_brush(rt, &hover_bg) {
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT { rect: self.media_prev_rect, radiusX: 6.0, radiusY: 6.0 },
                         &hb,
@@ -1394,7 +1469,7 @@ pub mod imp {
             } else {
                 play_bg
             };
-            if let Ok(pb) = rt.CreateSolidColorBrush(&play_fill, None) {
+            if let Some(pb) = self.solid_brush(rt, &play_fill) {
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT { rect: self.media_play_rect, radiusX: 7.0, radiusY: 7.0 },
                     &pb,
@@ -1411,7 +1486,7 @@ pub mod imp {
 
             // Next button
             if self.hover_media_btn == 2 {
-                if let Ok(hb) = rt.CreateSolidColorBrush(&hover_bg, None) {
+                if let Some(hb) = self.solid_brush(rt, &hover_bg) {
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT { rect: self.media_next_rect, radiusX: 6.0, radiusY: 6.0 },
                         &hb,
@@ -1429,7 +1504,7 @@ pub mod imp {
         }
 
         unsafe fn draw_speaker_icon(
-            &self,
+            &mut self,
             rt: &ID2D1HwndRenderTarget,
             cx: f32,
             cy: f32,
@@ -1438,7 +1513,7 @@ pub mod imp {
             muted: bool,
             col: D2D1_COLOR_F,
         ) {
-            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+            let Some(brush) = self.solid_brush(rt, &col) else {
                 return;
             };
             let s = size / 24.0;
@@ -1510,14 +1585,14 @@ pub mod imp {
         }
 
         unsafe fn draw_sun_icon(
-            &self,
+            &mut self,
             rt: &ID2D1HwndRenderTarget,
             cx: f32,
             cy: f32,
             size: f32,
             col: D2D1_COLOR_F,
         ) {
-            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+            let Some(brush) = self.solid_brush(rt, &col) else {
                 return;
             };
             let s = size / 24.0;
@@ -1546,7 +1621,7 @@ pub mod imp {
         }
 
         unsafe fn draw_mic_icon(
-            &self,
+            &mut self,
             rt: &ID2D1HwndRenderTarget,
             cx: f32,
             cy: f32,
@@ -1554,7 +1629,7 @@ pub mod imp {
             muted: bool,
             col: D2D1_COLOR_F,
         ) {
-            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+            let Some(brush) = self.solid_brush(rt, &col) else {
                 return;
             };
             let s = size / 24.0;
@@ -1620,7 +1695,7 @@ pub mod imp {
         }
 
         unsafe fn draw_lock_icon(
-            &self,
+            &mut self,
             rt: &ID2D1HwndRenderTarget,
             cx: f32,
             cy: f32,
@@ -1628,7 +1703,7 @@ pub mod imp {
             closed: bool,
             col: D2D1_COLOR_F,
         ) {
-            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+            let Some(brush) = self.solid_brush(rt, &col) else {
                 return;
             };
             let s = size / 24.0;
@@ -1681,14 +1756,14 @@ pub mod imp {
         }
 
         unsafe fn draw_music_note_icon(
-            &self,
+            &mut self,
             rt: &ID2D1HwndRenderTarget,
             cx: f32,
             cy: f32,
             size: f32,
             col: D2D1_COLOR_F,
         ) {
-            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+            let Some(brush) = self.solid_brush(rt, &col) else {
                 return;
             };
             let s = size / 24.0;
@@ -1726,7 +1801,7 @@ pub mod imp {
         }
 
         unsafe fn draw_play_pause_icon(
-            &self,
+            &mut self,
             rt: &ID2D1HwndRenderTarget,
             cx: f32,
             cy: f32,
@@ -1734,7 +1809,7 @@ pub mod imp {
             is_playing: bool,
             col: D2D1_COLOR_F,
         ) {
-            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+            let Some(brush) = self.solid_brush(rt, &col) else {
                 return;
             };
             let r = size * 0.5;
@@ -1763,7 +1838,7 @@ pub mod imp {
         }
 
         unsafe fn draw_skip_icon(
-            &self,
+            &mut self,
             rt: &ID2D1HwndRenderTarget,
             cx: f32,
             cy: f32,
@@ -1771,7 +1846,7 @@ pub mod imp {
             next: bool,
             col: D2D1_COLOR_F,
         ) {
-            let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+            let Some(brush) = self.solid_brush(rt, &col) else {
                 return;
             };
             let r = size * 0.45;
@@ -1869,6 +1944,7 @@ pub mod imp {
                             let _ = SetTimer(hwnd, TIMER_ANIM, 12, None);
                         } else {
                             let _ = ShowWindow(hwnd, SW_HIDE);
+                            st.on_hide();
                         }
                     }
                 } else if wparam.0 == TIMER_ANIM {
@@ -1906,6 +1982,7 @@ pub mod imp {
                                 st.content_alpha = 1.0;
                                 let _ = KillTimer(hwnd, TIMER_ANIM);
                                 let _ = ShowWindow(hwnd, SW_HIDE);
+                                st.on_hide();
                             }
                         }
                         AnimPhase::Idle => {
@@ -2106,12 +2183,20 @@ pub mod imp {
         }
     }
 
+    fn fnv1a_hash(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
     unsafe fn decode_wic_bitmap_to_d2d(
+        factory: &IWICImagingFactory,
         rt: &ID2D1HwndRenderTarget,
         bytes: &[u8],
     ) -> Option<ID2D1Bitmap> {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = factory.CreateStream().ok()?;
         stream.InitializeFromMemory(bytes).ok()?;
         let decoder = factory

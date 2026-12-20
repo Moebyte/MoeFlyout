@@ -37,6 +37,7 @@ pub mod imp {
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
+    use windows::Win32::UI::Input::Ime::ImmDisableIME;
     use windows::Win32::UI::Shell::{
         SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
         QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -219,6 +220,8 @@ pub mod imp {
         };
 
         unsafe {
+            // 守护进程与弹窗均无需文本输入，提前禁用 IME 以避免搜狗等输入法 DLL 注入常驻内存与线程
+            let _ = ImmDisableIME(u32::MAX);
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
 

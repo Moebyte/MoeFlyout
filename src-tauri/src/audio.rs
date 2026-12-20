@@ -64,8 +64,8 @@ mod imp {
         AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
-        STGM_READ,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED, STGM_READ,
     };
     use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
@@ -333,7 +333,9 @@ mod imp {
         if pwstr.is_null() {
             return String::new();
         }
-        pwstr.to_string().unwrap_or_default()
+        let s = pwstr.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(pwstr.0 as *const c_void));
+        s
     }
 
     fn bind_default_endpoint(
